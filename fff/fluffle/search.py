@@ -3,8 +3,12 @@
 reverse-image source search Tool
 Searches for posts matching local image files using reverse search reverse image search API.
 Stores results in MySQL database. Run as 'fff fluffle search'.
+
+By default it searches search.image_directories and files results into the configured
+folders. --folder and the destination options change that for one run (see run_folders).
 """
 
+import argparse
 import re
 import json
 import time
@@ -25,7 +29,7 @@ from fff.common import paths
 from fff.common.logging import logged_command
 from fff.common.single_instance import exclusive_command
 from fff.common.naming import sanitize_filename_component
-from fff.fluffle import ops
+from fff.fluffle import ops, run_folders
 
 # fff: the original imported these from scripts/ inside try/except ImportError
 from fff.fluffle.e621_matches import process_single_image, get_all_favorites
@@ -137,8 +141,10 @@ def get_image_files(directory: str, extensions: List[str], recursive: bool = Fal
     if recursive and exclude_dirs_lower:
         filtered_by_dir = []
         for file_path in image_files:
-            # Check if any parent directory name contains excluded names (substring match)
-            parent_names = [p.name.lower() for p in file_path.parents]
+            # Check if any subfolder name (below the searched folder: the folders above it don't
+            # count, or searching inside e.g. "Sort Me" would skip everything) contains an
+            # excluded name (substring match)
+            parent_names = [part.lower() for part in file_path.relative_to(directory_path).parent.parts]
             if not any(excluded_dir in parent_name for parent_name in parent_names for excluded_dir in exclude_dirs_lower):
                 filtered_by_dir.append(file_path)
             else:
@@ -847,14 +853,31 @@ def cleanup_old_responses(responses_dir: str, max_age_days: float = 5, pattern: 
 
 
 @logged_command("fluffle", "search", "fff.fluffle.search")
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    run_folders.add_arguments(parser)
+    return parser.parse_args(argv)
+
+
 @exclusive_command("fluffle_search")
-def main(argv=None):  # fff: argv accepted for the CLI; no options
+def main(argv=None):
     """Main function to run the image search."""
+    args = parse_args(argv)
     print("reverse-image source search Tool")
     print("=" * 80)
 
-    # Load configuration
-    config = load_config()
+    # Load configuration, with this run's folder choices applied
+    try:
+        raw_config = fff_config.load()
+        config, run_changes = run_folders.apply(load_config(), args,
+                                                reroute=lambda path: fff_config.test_path(path, raw_config))
+    except ValueError as exc:
+        print(f"[ERROR] {exc}")
+        return 2
+    if run_changes:
+        print("\nThis run only (config.yaml is unchanged):")
+        for line in run_changes:
+            print(f"  {line}")
 
     # Ensure all destination directories exist
     ensure_directories_exist(config)

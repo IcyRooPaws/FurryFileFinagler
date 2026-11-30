@@ -35,7 +35,7 @@ Global options: `fff [--config PATH] [--env prod|test] <command>`.
 | `fff e621 verify post-ids` | Check post ids in filenames against the DB (with a review GUI) |
 | `fff e621 rename-artists` | Rename files whose artist tags changed |
 | `fff e621 report deletion-timestamps` | Report how accurate deleted_at timestamps are |
-| `fff e621 report takedowns` | Interactive takedown viewer |
+| `fff e621 report takedowns` | Takedown viewer: --stats, --list, --takedown or --post, or a menu |
 | `fff e621 ai cleanup-deleted` | Posts e621 deleted as AI: snapshot, flag artist, unfavorite, optionally trash files, delete from DB (dry run by default; sync runs it with files trashed) |
 | `fff legacy migrate-ai-artists` | One-off: import data/ai_artist.md into ai_flagged_artists |
 | `fff e621 verify file-paths` | Verify posts.file_path and repair broken paths |
@@ -48,7 +48,7 @@ Global options: `fff [--config PATH] [--env prod|test] <command>`.
 | `fff e621 favorites swap-duplicates` | Move favorites from 'inferior/duplicate of' posts to their replacements |
 | `fff e621 favorites from-md5` | Look up md5s from data/md5_search/md5.txt and favorite the matches |
 | `fff e621 files find-deleted` | Look for local files of deleted posts (checks up to 10 posts) |
-| `fff e621 files unfavorited` | Interactive menu for unfavorited posts (archive / delete; files move to the unfavorited folder) |
+| `fff e621 files unfavorited` | Archive, delete or list unfavorited posts (files move to the unfavorited folder); --action or a menu |
 | `fff e621 files orphaned` | Move library files of posts no longer in the database or favorites to the unfavorited folder |
 | `fff e621 files restore` | Restore files listed in a deleted-files CSV (one-off tool) |
 | `fff e621 report favorites-diff` | Compare database post ids with live favorites |
@@ -56,13 +56,13 @@ Global options: `fff [--config PATH] [--env prod|test] <command>`.
 | `fff e621 db-export` | Download e621 DB exports and load them into e621_db_dump_* tables |
 | `fff e621 reset-db` | Drop all e621_posts_db tables (asks to confirm) |
 | `fff db inspect-hashes` | Print the image_sorting_hashes schema and hash columns |
-| `fff fluffle search` | Reverse-search images with reverse search (+FuzzySearch), process e621/FA matches, sort the rest |
+| `fff fluffle search` | Reverse-search images with reverse search (+FuzzySearch), process e621/FA matches, sort the rest; --folder and destination options change one run |
 | `fff fluffle process-e621` | Process stored exact e621 matches: favorite, download, move existing code (applies the blacklist) |
 | `fff fluffle process-fa` | Process stored exact FA matches (no e621 match): favorite, download, move existing code |
 | `fff fluffle sync-fa-favorites` | Favorite on FA the images that matched both e621 and FA |
 | `fff fluffle verify-db` | Print recent rows and counts from image_search |
-| `fff fa rename-authors` | Rename *-FA-* files from author name to author id (mappings from the search database; interactive) |
-| `fff fa rename-authors-manual` | Same, with mappings from config/fa_author_mappings.yaml (interactive) |
+| `fff fa rename-authors` | Rename *-FA-* files from author name to author id (mappings from the search database) |
+| `fff fa rename-authors-manual` | Same, with mappings from config/fa_author_mappings.yaml |
 | `fff sort` | Sort and archive files, organize tags and artists, maintain the library, and find duplicates |
 | `fff e621 fix-no-source-names` | Rename files whose path name differs from posts.file_name (excludes Fav/Artists, Tag Sorted, ...) |
 | `fff dupes advanced` | Multi-stage duplicate finder (currently broken) |

@@ -6,10 +6,9 @@ agreement is saved: declining just means FFF asks again next time.
 from __future__ import annotations
 
 import json
-import sys
 from datetime import datetime
 
-from fff.common import paths
+from fff.common import console, paths
 
 CONSENT_FILE = paths.DATA_DIR / "consent.json"
 
@@ -61,8 +60,7 @@ def require_consent(key: str) -> bool:
         return True
     print()
     print(PROMPTS[key])
-    stdin = sys.stdin
-    if stdin is None or not stdin.isatty():
+    if not console.is_interactive():
         print(f"Not agreed to yet, so this step is skipped. Agree by opening the FFF Manager "
               f"or running: fff consent {key.replace('_', '-')}")
         return False

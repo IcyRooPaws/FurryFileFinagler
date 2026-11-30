@@ -1,20 +1,27 @@
 """Unified desktop control center for FFF workflows and tools.
 
-Workflows are CLI commands run as child processes (output in the Activity log). Tools are
+Workflows are CLI commands run as child processes (output in the Activity log). A command
+that would ask questions in a console gets its answers here instead: the action's Form is
+shown as a dialog first and turned into command-line options, and the child gets no stdin, so
+nothing can sit waiting for console input the Manager can't give. Tools are
 the desktop editors and reviewers; they open inside this window (see fff.gui.host), stay
 alive while you move between pages, and can also be popped out into their own window.
 """
 from __future__ import annotations
 
 import importlib
+import os
 import queue
 import subprocess
 import sys
 import threading
 import webbrowser
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
 
 from fff.common import paths
+from fff.fluffle import run_folders
 
 
 def stop_process_tree(process: subprocess.Popen) -> None:
@@ -32,13 +39,99 @@ def stop_process_tree(process: subprocess.Popen) -> None:
 
 
 @dataclass(frozen=True)
+class Option:
+    """One answer in a Form: the options it adds to the command."""
+    label: str
+    args: tuple[str, ...] = ()
+    changes_data: bool = False
+    number: str | None = None   # label of a whole-number field shown beside it; its value follows args
+    number_default: str = ""
+
+
+@dataclass(frozen=True)
+class FolderField:
+    """A folder asked for in a Form, passed as '<flag> <path>'."""
+    flag: str
+    label: str
+    hint: str = ""
+    required: bool = False
+    must_exist: bool = True   # False: only has to be a full path (the command creates it)
+    section: str = ""         # heading shown above the first field of each section
+
+
+@dataclass(frozen=True)
+class Check:
+    """A tick box in a Form, passed as ``on`` when ticked and ``off`` when not."""
+    label: str
+    on: str
+    off: str
+
+
+@dataclass(frozen=True)
+class Form:
+    """Questions asked in a dialog before the command runs (instead of in a console)."""
+    question: str = ""
+    options: tuple[Option, ...] = ()
+    folders: tuple[FolderField, ...] = ()
+    checks: tuple[Check, ...] = ()
+    # Current values (folders by flag, checks by Check.on). The dialog starts from them and
+    # only passes what was changed, so an untouched field leaves the command's own default.
+    current: Callable[[], dict] | None = None
+
+
+@dataclass(frozen=True)
 class Action:
     title: str
     detail: str
     command: tuple[str, ...]
     changes_data: bool = False
     browser_url: str | None = None
-    interactive: bool = False
+    form: Form | None = None
+    confirm: str | None = None   # extra warning in the confirmation dialog
+
+
+def _same_path(a: str, b: str) -> bool:
+    return bool(a and b) and os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def form_args(form: Form, choice: int = 0, number: str = "", folders: dict | None = None,
+              checks: dict | None = None, current: dict | None = None
+              ) -> tuple[tuple[str, ...], bool | None, list[str]]:
+    """The command-line options for the answers given in ``form``'s dialog, whether the chosen
+    option changes data (None for a form without options), and a line per answer for the
+    confirmation. Raises ValueError with a message for the user."""
+    folders, checks, current = folders or {}, checks or {}, current or {}
+    args, summary, changes_data = [], [], None
+    if form.options:
+        option = form.options[choice]
+        args += option.args
+        summary.append(option.label)
+        changes_data = option.changes_data
+        if option.number is not None:
+            number = number.strip()
+            if not number.isdigit() or int(number) < 1:
+                raise ValueError(f"{option.number}: enter a whole number above 0.")
+            args.append(number)
+    for field in form.folders:
+        value = (folders.get(field.flag) or "").strip()
+        if not value:
+            if field.required:
+                raise ValueError(f"{field.label}: choose a folder.")
+            continue
+        if _same_path(value, str(current.get(field.flag) or "")):
+            continue
+        if field.must_exist and not Path(value).is_dir():
+            raise ValueError(f"{field.label}: folder not found.")
+        if not Path(value).is_absolute():
+            raise ValueError(f"{field.label}: use a full path, like D:/Pictures/Inbox.")
+        args += [field.flag, value]
+        summary.append(f"{field.label}: {value}")
+    for check in form.checks:
+        ticked = bool(checks.get(check.on, current.get(check.on, False)))
+        if ticked != bool(current.get(check.on, False)):
+            args.append(check.on if ticked else check.off)
+            summary.append(f"{check.label}: {'yes' if ticked else 'no'}")
+    return tuple(args), changes_data, summary
 
 
 @dataclass(frozen=True)
@@ -58,6 +151,13 @@ class Tool:
     warning: str | None = None  # shown before opening; opening asks for confirmation
 
 
+def _source_search_current() -> dict:
+    """The folders and settings 'fff fluffle search' would use now (this environment's)."""
+    from fff.common import config as fff_config
+
+    return run_folders.current_values(fff_config.legacy_view("fluffle"))
+
+
 PAGES = (
     Page("Overview", "Health checks and the daily workflow.", (
         Action("Check setup", "Check Python packages and configured folders.", ("doctor", "--skip-db")),
@@ -74,18 +174,42 @@ PAGES = (
         Action("Find deleted-post files", "Search for local files belonging to deleted posts.",
                ("e621", "files", "find-deleted")),
         Action("Review unfavorited files", "Choose whether to archive or delete local files.",
-               ("e621", "files", "unfavorited"), changes_data=True, interactive=True),
+               ("e621", "files", "unfavorited"), changes_data=True, form=Form(
+                   "Posts in the database that are no longer favorited:", (
+                       Option("List them (no changes)", ("--action", "details")),
+                       Option("Archive their post information only", ("--action", "archive"),
+                              changes_data=True),
+                       Option("Archive, then delete the posts and move their files to the unfavorited folder",
+                              ("--action", "archive-delete", "--yes"), changes_data=True),
+                       Option("Delete the posts without archiving (files move to the unfavorited folder)",
+                              ("--action", "delete", "--yes"), changes_data=True),
+                   ))),
         Action("Verify file paths", "Check and repair paths stored for e621 posts.",
                ("e621", "verify", "file-paths"), changes_data=True),
         Action("Favorite from MD5 list", "Look up hashes from data/md5_search/md5.txt.",
                ("e621", "favorites", "from-md5"), changes_data=True),
-        Action("View takedowns", "Inspect deletion and takedown details.", ("e621", "report", "takedowns")),
+        Action("View takedowns", "Inspect deletion and takedown details.", ("e621", "report", "takedowns"),
+               form=Form("Show:", (
+                   Option("Takedown statistics", ("--stats",)),
+                   Option("Newest takedowns", ("--list",), number="How many", number_default="50"),
+                   Option("One takedown and the posts it affects", ("--takedown",), number="Takedown ID"),
+                   Option("Takedowns affecting a post", ("--post",), number="Post ID"),
+               ))),
         Action("Open archive gallery", "Browse the local archive in your web browser.",
                ("web",), browser_url="http://127.0.0.1:5000"),
     )),
     Page("Source Search", "Find image sources and process e621 or FurAffinity matches.", (
         Action("Search inbox folders", "Run reverse-image and FuzzySearch on configured folders.",
                ("fluffle", "search"), changes_data=True),
+        Action("Search one folder", "Pick a folder to search and where its files go, for this run only.",
+               ("fluffle", "search"), changes_data=True, form=Form(
+                   folders=(FolderField("--folder", "Folder to search", required=True, section="Search"),)
+                   + tuple(FolderField(d.flag, d.label, must_exist=False,
+                                       section="Where files go (this run only; config.yaml is unchanged)")
+                           for d in run_folders.DESTINATIONS),
+                   checks=(Check("Include subfolders", "--recursive", "--no-recursive"),
+                           Check("Search files that were searched before", "--reprocess", "--no-reprocess")),
+                   current=lambda: _source_search_current())),
         Action("Process e621 matches", "Favorite and download exact e621 matches; apply configured rules.",
                ("fluffle", "process-e621"), changes_data=True),
         Action("Process FurAffinity matches", "Favorite and download exact FurAffinity matches.",
@@ -95,7 +219,13 @@ PAGES = (
         Action("Sync FA source links", "Read FA links from e621 posts and favorite missing FA favorites.",
                ("fa", "sync-external"), changes_data=True),
         Action("Rename FA authors", "Rename files using author IDs from the search database.",
-               ("fa", "rename-authors"), changes_data=True, interactive=True),
+               ("fa", "rename-authors"), changes_data=True, form=Form(
+                   "Rename *-FA-* files from author name to author ID:", (
+                       Option("Preview only (no files change)", ("--dry-run",)),
+                       Option("Rename the files", ("--yes",), changes_data=True),
+                   ),
+                   folders=(FolderField("--directory", "Folder to search", hint="Leave empty to use "
+                                        "furaffinity.rename_search_directory from config.yaml."),))),
     )),
     Page("Library", "Sort, hash, archive, and maintain local media.", (
         Action("Run sorting workflow", "Run tag sorting, file sorting, artist sorting, archiving, and maintenance.",
@@ -114,7 +244,8 @@ PAGES = (
         Action("Copy database schema", "Refresh test databases from production schema only.",
                ("db", "copy-schema"), changes_data=True),
         Action("Copy database data", "Replace test database contents with production data.",
-               ("db", "copy-data"), changes_data=True, interactive=True),
+               ("db", "copy-data", "--yes"), changes_data=True,
+               confirm="Everything in the test databases is replaced. Production is only read."),
     )),
 )
 
@@ -138,6 +269,142 @@ TOOLS = (
     Tool("generic-tags", "Generic tags", "Mark archive tags as generic or not, and copy a query that leaves "
          "the generic ones out.", "fff.gui.generic_tags_ui", ("gui", "generic-tags")),
 )
+
+
+class FormDialog:
+    """Modal dialog for an action's Form. ``result`` is (extra args, changes data or None,
+    summary lines), or None when cancelled."""
+
+    def __init__(self, parent, action: Action, *, wait: bool = True):
+        import tkinter as tk
+        from tkinter import ttk
+
+        from fff.gui import theme
+
+        self.form = action.form
+        self.result = None
+        try:
+            self.current = dict(self.form.current()) if self.form.current else {}
+        except Exception:  # no config yet: start empty, the command reports what's missing
+            self.current = {}
+        self.window = window = tk.Toplevel(parent)
+        window.title(action.title)
+        window.configure(bg=theme.PALETTE["page"])
+        window.transient(parent)
+        window.resizable(False, False)
+
+        body = ttk.Frame(window, padding=(20, 16, 20, 14))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        ttk.Label(body, text=action.title, style="Heading.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(body, text=action.detail, style="Muted.TLabel", wraplength=560, justify="left").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(2, 12))
+        row = 2
+        bold = (theme.UI_FONT_BOLD, 10)
+
+        self.folders: dict[str, object] = {}
+        section = None
+        for field in self.form.folders:
+            if field.section and field.section != section:
+                section = field.section
+                ttk.Label(body, text=section, font=bold).grid(
+                    row=row, column=0, columnspan=3, sticky="w", pady=(0 if row == 2 else 10, 4))
+                row += 1
+            ttk.Label(body, text=field.label).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=2)
+            variable = tk.StringVar(value=str(self.current.get(field.flag) or ""))
+            ttk.Entry(body, textvariable=variable, width=64).grid(row=row, column=1, sticky="ew", pady=2)
+            ttk.Button(body, text="Browse…", command=lambda f=field, v=variable: self._browse(f, v)).grid(
+                row=row, column=2, padx=(6, 0), pady=2)
+            self.folders[field.flag] = variable
+            row += 1
+            if field.hint:
+                ttk.Label(body, text=field.hint, style="Muted.TLabel", wraplength=440,
+                          justify="left").grid(row=row, column=1, columnspan=2, sticky="w", pady=(0, 2))
+                row += 1
+        if self.form.folders:
+            ttk.Frame(body, height=10).grid(row=row, column=0)
+            row += 1
+
+        self.checks: dict[str, object] = {}
+        for check in self.form.checks:
+            variable = tk.BooleanVar(value=bool(self.current.get(check.on, False)))
+            ttk.Checkbutton(body, text=check.label, variable=variable).grid(
+                row=row, column=0, columnspan=3, sticky="w", pady=1)
+            self.checks[check.on] = variable
+            row += 1
+
+        self.choice = tk.IntVar(value=0)
+        self.numbers: dict[int, tuple[object, object]] = {}
+        if self.form.question:
+            ttk.Label(body, text=self.form.question, font=bold).grid(
+                row=row, column=0, columnspan=3, sticky="w", pady=(0, 4))
+            row += 1
+        for index, option in enumerate(self.form.options):
+            ttk.Radiobutton(body, text=option.label, variable=self.choice, value=index,
+                            command=self._sync_numbers).grid(row=row, column=0, columnspan=3, sticky="w", pady=1)
+            row += 1
+            if option.number is not None:
+                line = ttk.Frame(body)
+                line.grid(row=row, column=0, columnspan=3, sticky="w", padx=(26, 0), pady=(0, 4))
+                ttk.Label(line, text=option.number).pack(side="left")
+                variable = tk.StringVar(value=option.number_default)
+                entry = ttk.Entry(line, textvariable=variable, width=12)
+                entry.pack(side="left", padx=(8, 0))
+                self.numbers[index] = (variable, entry)
+                row += 1
+
+        self.error = ttk.Label(body, text="", style="Error.TLabel", wraplength=560, justify="left")
+        self.error.grid(row=row, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        row += 1
+        buttons = ttk.Frame(body)
+        buttons.grid(row=row, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="right")
+        ttk.Button(buttons, text="Run", style="Primary.TButton", command=self.submit).pack(side="right", padx=(0, 8))
+
+        self._sync_numbers()
+        window.bind("<Return>", lambda _e: self.submit())
+        window.bind("<Escape>", lambda _e: self.cancel())
+        window.protocol("WM_DELETE_WINDOW", self.cancel)
+        window.update_idletasks()
+        x = parent.winfo_rootx() + max((parent.winfo_width() - window.winfo_reqwidth()) // 2, 0)
+        y = parent.winfo_rooty() + max((parent.winfo_height() - window.winfo_reqheight()) // 3, 0)
+        window.geometry(f"+{x}+{y}")
+        if wait:
+            window.grab_set()
+            window.focus_set()
+            window.wait_window()
+
+    def _sync_numbers(self) -> None:
+        for index, (_variable, entry) in self.numbers.items():
+            entry.configure(state="normal" if index == self.choice.get() else "disabled")
+
+    def _browse(self, field: FolderField, variable) -> None:
+        from tkinter import filedialog
+
+        start = variable.get().strip()
+        while start and not os.path.isdir(start):  # a folder that doesn't exist yet: start at its parent
+            parent = os.path.dirname(start.rstrip("/\\"))
+            start = "" if parent == start else parent
+        folder = filedialog.askdirectory(parent=self.window, initialdir=start or None,
+                                         title=field.label, mustexist=field.must_exist)
+        if folder:
+            variable.set(folder)
+
+    def submit(self) -> None:
+        choice = self.choice.get()
+        number = self.numbers[choice][0].get() if choice in self.numbers else ""
+        try:
+            self.result = form_args(self.form, choice, number,
+                                    {flag: v.get() for flag, v in self.folders.items()},
+                                    {on: v.get() for on, v in self.checks.items()}, self.current)
+        except ValueError as exc:
+            self.error.configure(text=str(exc))
+            return
+        self.window.destroy()
+
+    def cancel(self) -> None:
+        self.result = None
+        self.window.destroy()
 
 
 def current_environment() -> str:
@@ -442,26 +709,35 @@ class ManagerApp:
         if self.active_process is not None and self.active_process.poll() is None:
             messagebox.showinfo("FFF Manager", "A command is already running.", parent=self.root)
             return
-        if action.changes_data and not messagebox.askyesno(
+        extra, changes_data, chosen = (), action.changes_data, []
+        if action.form is not None:
+            answer = FormDialog(self.root, action).result
+            if answer is None:
+                return
+            extra, option_changes, chosen = answer
+            if option_changes is not None:
+                changes_data = option_changes
+        if changes_data and not messagebox.askyesno(
                 "Confirm action",
-                f"{action.title}\n\n{action.detail}\n\nThis may contact live services or change "
-                f"database/files ({self.environment} environment). Continue?",
+                f"{action.title}\n\n{chr(10).join(chosen) or action.detail}\n\n"
+                + (f"{action.confirm}\n\n" if action.confirm else "")
+                + f"This may contact live services or change database/files ({self.environment} "
+                  f"environment). Continue?",
                 parent=self.root):
             return
 
-        command = self._fff_command(action.command)
+        command = self._fff_command(action.command + extra)
         self.log_line(f"\n> {' '.join(command)}", "warning" if action.changes_data else "")
         self.status.set(f"Running: {action.title}")
         self._set_run_buttons("disabled")
         self.current_action = action
         try:
-            creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if action.interactive \
-                else getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            process_options = {"cwd": paths.ROOT, "creationflags": creationflags}
-            if not action.interactive:
-                process_options.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                       encoding="utf-8", errors="replace", bufsize=1)
-            self.active_process = subprocess.Popen(command, **process_options)
+            # No stdin: a prompt the Manager doesn't answer fails at once instead of hanging.
+            # Unbuffered, so the Activity log shows output as it is printed.
+            self.active_process = subprocess.Popen(
+                command, cwd=paths.ROOT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", errors="replace", bufsize=1, env={**os.environ, "PYTHONUNBUFFERED": "1"})
         except OSError as exc:
             self.active_process = None
             self.current_action = None

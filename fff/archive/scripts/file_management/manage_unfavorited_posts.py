@@ -2,12 +2,17 @@
 """
 Script to manage posts that are in the database but not in current favorites.
 Provides options to clean up, archive, or investigate these posts.
+
+Pick what to do with --action (the Manager does); without it, a menu asks in the console.
+Deleting asks to confirm unless --yes is given.
 """
 
+import argparse
 import logging
 
 
 from fff.archive.config import load_config
+from fff.common import console
 from fff.archive.logging_setup import setup_logging
 from fff.archive import paths as archive_paths
 from fff.archive.db import connect_to_mysql, create_tables_if_not_exists, archive_unfavorited_posts
@@ -114,8 +119,83 @@ def remove_posts(conn, posts):
     return len(post_ids)
 
 
+ACTIONS = {  # menu number -> --action value
+    '1': 'archive-delete',
+    '2': 'archive',
+    '3': 'delete',
+    '4': 'details',
+}
+
+
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--action", choices=sorted(ACTIONS.values()),
+                        help="archive-delete: archive the post info, then delete the posts and move their files "
+                             "to the unfavorited folder; archive: archive the post info only; delete: delete "
+                             "without archiving; details: list the posts (no changes)")
+    parser.add_argument("--yes", action="store_true", help="Delete without asking to confirm")
+    return parser.parse_args(argv)
+
+
+def _has_console():
+    return console.is_interactive()
+
+
+def _confirm_delete(question, assume_yes):
+    if assume_yes:
+        return True
+    if not _has_console():
+        print("Deletion cancelled: no console to confirm in. Pass --yes to delete without asking.")
+        return False
+    return input(question).lower() == 'yes'
+
+
+def _ask_action():
+    print("Options:")
+    print("1. Archive and delete all unfavorited posts (files move to the unfavorited folder)")
+    print("2. Just archive post information (no deletion)")
+    print("3. Delete without archiving")
+    print("4. Show detailed post information")
+    print("5. Exit")
+    print()
+    choice = input("Enter your choice (1-5): ").strip()
+    if choice == '5':
+        return 'exit'
+    return ACTIONS.get(choice, 'invalid')
+
+
+def _show_details(posts):
+    print(f"\n=== Detailed Information for {len(posts)} Unfavorited Posts ===")
+
+    files_count = sum(1 for p in posts if p['has_file'])
+    print(f"Posts with downloaded files: {files_count}")
+    print(f"Posts without files: {len(posts) - files_count}")
+
+    rating_counts = {}
+    for post in posts:
+        rating = post['rating']
+        rating_counts[rating] = rating_counts.get(rating, 0) + 1
+
+    print(f"By rating: {rating_counts}")
+    print()
+
+    for post in posts:
+        print(f"Post {post['id']}: {post['file_name'] or 'No file_name'}")
+        print(f"  Rating: {post['rating']}")
+        print(f"  Ingested: {post['ingested_at']}")
+        print(f"  Has file: {'Yes' if post['has_file'] else 'No'}")
+        print(f"  E621: https://e621.net/posts/{post['id']}")
+        print()
+
+
 def main(argv=None):
-    """Main function with interactive options. fff: argv is accepted for the CLI but unused."""
+    """Archive, delete or list the posts that are no longer favorited."""
+    args = _parse_args(argv)
+    if args.action is None and not _has_console():
+        print("No action chosen and no console to ask in. Pick one with --action "
+              f"({', '.join(sorted(ACTIONS.values()))}).")
+        return 2
+
     config = load_config()
     mysql_config = config.get("mysql", {})
     log_config = config.get("log", {})
@@ -131,7 +211,7 @@ def main(argv=None):
     conn = connect_to_mysql(mysql_config)
     if not conn:
         logging.error("Failed to connect to MySQL database")
-        return
+        return 1
 
     create_tables_if_not_exists(conn)
 
@@ -140,86 +220,57 @@ def main(argv=None):
 
         if not posts:
             print("No unfavorited posts found. All database posts are still in your current favorites.")
-            return
+            return 0
 
         print(f"Found {len(posts)} posts in database that are no longer in your favorites.")
         print()
-        print("Options:")
-        print("1. Archive and delete all unfavorited posts (files move to the unfavorited folder)")
-        print("2. Just archive post information (no deletion)")
-        print("3. Delete without archiving")
-        print("4. Show detailed post information")
-        print("5. Exit")
-        print()
 
-        choice = input("Enter your choice (1-5): ").strip()
+        action = args.action or _ask_action()
 
-        if choice == '5':
+        if action == 'exit':
             print("Exiting...")
-            return
 
-        if choice == '1':
-            # Archive and delete
+        elif action == 'archive-delete':
             print(f"\nArchiving information for {len(posts)} posts...")
             if archive_unfavorited_posts(conn, posts):
                 print("Archive created successfully.")
-                confirm = input(f"Are you sure you want to DELETE {len(posts)} posts from the database "
-                                "and move their files to the unfavorited folder? (yes/no): ")
-                if confirm.lower() == 'yes':
+                if _confirm_delete(f"Are you sure you want to DELETE {len(posts)} posts from the database "
+                                   "and move their files to the unfavorited folder? (yes/no): ", args.yes):
                     print(f"Deleted {remove_posts(conn, posts)} posts from database.")
                 else:
                     print("Deletion cancelled.")
             else:
                 print("Failed to create archive. Deletion cancelled for safety.")
+                return 1
 
-        elif choice == '2':
-            # Just archive
+        elif action == 'archive':
             print(f"\nArchiving information for {len(posts)} posts...")
             if archive_unfavorited_posts(conn, posts):
                 print("Archive created successfully. Posts remain in database.")
             else:
                 print("Failed to create archive.")
+                return 1
 
-        elif choice == '3':
-            # Delete without archiving
-            confirm = input(f"Are you sure you want to DELETE {len(posts)} posts WITHOUT archiving "
-                            "(their files move to the unfavorited folder)? (yes/no): ")
-            if confirm.lower() == 'yes':
+        elif action == 'delete':
+            if _confirm_delete(f"Are you sure you want to DELETE {len(posts)} posts WITHOUT archiving "
+                               "(their files move to the unfavorited folder)? (yes/no): ", args.yes):
                 print(f"Deleted {remove_posts(conn, posts)} posts from database.")
             else:
                 print("Deletion cancelled.")
 
-        elif choice == '4':
-            # Show detailed information
-            print(f"\n=== Detailed Information for {len(posts)} Unfavorited Posts ===")
-
-            files_count = sum(1 for p in posts if p['has_file'])
-            print(f"Posts with downloaded files: {files_count}")
-            print(f"Posts without files: {len(posts) - files_count}")
-
-            rating_counts = {}
-            for post in posts:
-                rating = post['rating']
-                rating_counts[rating] = rating_counts.get(rating, 0) + 1
-
-            print(f"By rating: {rating_counts}")
-            print()
-
-            for post in posts:
-                print(f"Post {post['id']}: {post['file_name'] or 'No file_name'}")
-                print(f"  Rating: {post['rating']}")
-                print(f"  Ingested: {post['ingested_at']}")
-                print(f"  Has file: {'Yes' if post['has_file'] else 'No'}")
-                print(f"  E621: https://e621.net/posts/{post['id']}")
-                print()
+        elif action == 'details':
+            _show_details(posts)
 
         else:
             print("Invalid choice.")
 
     except Exception as e:
         logging.error("Error during processing: %s", e)
+        return 1
     finally:
         conn.close()
+    return 0
+
 
 if __name__ == "__main__":
     main()

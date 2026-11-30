@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# fff: the interactive input() menu is kept as-is.
-# fff: main(argv) parses an option-less argparse parser so --help works; the original took no arguments.
+# fff: options pick one view and exit (the Manager uses them); with none, the original
+# fff: interactive input() menu runs in a console.
 """
 Utility script to view takedown details from the database.
 
@@ -17,6 +17,7 @@ import logging
 
 
 from fff.archive.config import load_config
+from fff.common import console
 from fff.archive.db import (
     connect_to_mysql,
     get_takedown_by_id,
@@ -209,9 +210,84 @@ def get_takedown_statistics(conn):
         cursor.close()
 
 
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    view = parser.add_mutually_exclusive_group()
+    view.add_argument("--stats", action="store_true", help="Show takedown statistics")
+    view.add_argument("--list", type=int, nargs="?", const=50, metavar="N",
+                      help="List the newest N takedowns (default: 50)")
+    view.add_argument("--takedown", type=int, metavar="ID", help="Show one takedown and the posts it affects")
+    view.add_argument("--post", type=int, metavar="ID", help="Show the takedowns affecting one post")
+    return parser.parse_args(argv)
+
+
+def _show_requested_view(conn, args):
+    """Run the view picked with an option. False when no option was given."""
+    if args.stats:
+        get_takedown_statistics(conn)
+    elif args.list is not None:
+        list_all_takedowns(conn, max(args.list, 1))
+    elif args.takedown is not None:
+        view_takedown_details(conn, args.takedown)
+    elif args.post is not None:
+        view_post_takedowns(conn, args.post)
+    else:
+        return False
+    return True
+
+
+def _interactive_menu(conn):
+    while True:
+        print("\n" + "=" * 80)
+        print("TAKEDOWN DETAILS VIEWER")
+        print("=" * 80)
+        print("\n1. List all takedowns")
+        print("2. View specific takedown details")
+        print("3. View takedowns for a specific post")
+        print("4. View statistics")
+        print("5. Exit")
+        print()
+
+        choice = input("Enter choice (1-5): ").strip()
+
+        if choice == '1':
+            limit_str = input("How many takedowns to show? (default: 50): ").strip()
+            limit = int(limit_str) if limit_str.isdigit() else 50
+            list_all_takedowns(conn, limit)
+
+        elif choice == '2':
+            takedown_id = input("Enter takedown ID: ").strip()
+            if takedown_id.isdigit():
+                view_takedown_details(conn, int(takedown_id))
+            else:
+                print("Invalid takedown ID")
+
+        elif choice == '3':
+            post_id = input("Enter post ID: ").strip()
+            if post_id.isdigit():
+                view_post_takedowns(conn, int(post_id))
+            else:
+                print("Invalid post ID")
+
+        elif choice == '4':
+            get_takedown_statistics(conn)
+
+        elif choice == '5':
+            print("\nExiting...")
+            break
+
+        else:
+            print("\nInvalid choice. Please enter 1-5.")
+
+
 def main(argv=None):
     """Main entry point."""
-    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args(argv)  # fff: --help only
+    args = _parse_args(argv)
+    interactive = not any((args.stats, args.list is not None, args.takedown is not None, args.post is not None))
+    if interactive and not console.is_interactive():
+        print("No view chosen and no console to ask in. Pick one with --stats, --list [N], "
+              "--takedown ID or --post ID.")
+        return 2
     setup_logging()
 
     try:
@@ -224,48 +300,8 @@ def main(argv=None):
             sys.exit(1)
 
         try:
-            while True:
-                print("\n" + "=" * 80)
-                print("TAKEDOWN DETAILS VIEWER")
-                print("=" * 80)
-                print("\n1. List all takedowns")
-                print("2. View specific takedown details")
-                print("3. View takedowns for a specific post")
-                print("4. View statistics")
-                print("5. Exit")
-                print()
-
-                choice = input("Enter choice (1-5): ").strip()
-
-                if choice == '1':
-                    limit_str = input("How many takedowns to show? (default: 50): ").strip()
-                    limit = int(limit_str) if limit_str.isdigit() else 50
-                    list_all_takedowns(conn, limit)
-
-                elif choice == '2':
-                    takedown_id = input("Enter takedown ID: ").strip()
-                    if takedown_id.isdigit():
-                        view_takedown_details(conn, int(takedown_id))
-                    else:
-                        print("Invalid takedown ID")
-
-                elif choice == '3':
-                    post_id = input("Enter post ID: ").strip()
-                    if post_id.isdigit():
-                        view_post_takedowns(conn, int(post_id))
-                    else:
-                        print("Invalid post ID")
-
-                elif choice == '4':
-                    get_takedown_statistics(conn)
-
-                elif choice == '5':
-                    print("\nExiting...")
-                    break
-
-                else:
-                    print("\nInvalid choice. Please enter 1-5.")
-
+            if not _show_requested_view(conn, args):
+                _interactive_menu(conn)
         finally:
             conn.close()
 
@@ -276,6 +312,7 @@ def main(argv=None):
         logging.error(f"Script failed: {e}", exc_info=True)
         print(f"Script failed: {e}")
         sys.exit(1)
+    return 0
 
 
 if __name__ == "__main__":

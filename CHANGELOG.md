@@ -15,6 +15,47 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 The version lives in `fff/__init__.py` (`fff --version` prints it). `pyproject.toml` reads it
 from there, and a test checks that the newest entry here matches it.
 
+## [1.37.0] - 2026-11-30
+
+### Added
+- Search one folder: a new Manager action on the Source Search page. Pick any folder to run
+  through the source search, and change where its files go for that run only: e621 and
+  FurAffinity downloads, the originals matched on each, other-site sources, no source,
+  deleted source and blacklisted. The fields start with the folders the search uses now,
+  and only the ones you change are passed. There are also ticks for including subfolders
+  and for searching files that were searched before. `config.yaml` is never changed.
+- `fff fluffle search` takes the same choices as options: `--folder PATH` (repeatable),
+  `--recursive/--no-recursive`, `--reprocess/--no-reprocess`, and one option per
+  destination (`--e621-downloads`, `--fa-downloads`, `--e621-originals`, `--fa-originals`,
+  `--other-sourced`, `--not-found`, `--deleted-source`, `--blacklisted`). It refuses a
+  destination that is one of the folders being searched. In the test environment, chosen
+  folders map under the test root like configured ones, so a test run never touches
+  production folders.
+
+### Changed
+- Nothing in the Manager asks questions in a console any more. Four actions used to: "View
+  takedowns" sat waiting for a menu choice nobody could type, and "Review unfavorited files",
+  "Rename FA authors" and "Copy database data" opened a separate console window. Now each
+  one asks first in a Manager dialog (which view, which action, preview or rename, which
+  folder), then runs in the Activity log like every other workflow. Changing choices are
+  still confirmed before they run.
+- The commands behind them take the answers as options, so they can also be scripted:
+  `fff e621 report takedowns --stats | --list [N] | --takedown ID | --post ID`,
+  `fff e621 files unfavorited --action {details,archive,archive-delete,delete} [--yes]`, and
+  `fff fa rename-authors` / `rename-authors-manual` `[--directory PATH] [--dry-run | --yes]`.
+  Without options they still ask in a console. With no console they stop with a message
+  saying which option to pass. The FA renamers only preview in that case.
+
+### Fixed
+- Commands started from the Manager get no console input, so a prompt it doesn't answer
+  fails straight away instead of hanging the run. Their output also reaches the Activity
+  log as it is printed instead of in bursts.
+- The "is anyone at a console?" check (also used by the cookie consent question) no longer
+  mistakes Windows' NUL device for a console.
+- The source search's `exclude_directories` only match subfolders of the folder being
+  searched. Before, a folder above it counted too, so searching a folder inside, say,
+  "Sort Me" skipped every file in it.
+
 ## [1.36.0] - 2026-11-25
 
 ### Added

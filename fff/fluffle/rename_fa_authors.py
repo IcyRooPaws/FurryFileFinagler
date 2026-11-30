@@ -4,8 +4,12 @@
 FurAffinity Author Name to ID Renamer
 This script queries the database for FurAffinity author mappings and renames files
 that contain author names to use author IDs instead, while preserving file modification times.
+
+--directory, --dry-run and --yes answer the questions up front (the Manager passes them).
+Without them the script asks in the console; with no console it only previews.
 """
 
+import argparse
 import os
 import sys
 import re
@@ -16,6 +20,7 @@ import mysql.connector
 from mysql.connector import Error
 
 from fff.common import config as fff_config
+from fff.common import console
 from fff.common import db
 from fff.fluffle import ops
 
@@ -195,8 +200,79 @@ def process_files(files: List[Path], author_mappings: List[Tuple[str, str]], dry
     print(f"  Total files processed: {len(files)}")
 
 
-def main(argv=None):  # fff: argv accepted for the CLI; no options
+def parse_args(argv, description=__doc__):
+    """Options shared with rename_fa_authors_manual."""
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--directory", metavar="PATH",
+                        help="Folder to search for *-FA-* files (default: furaffinity.rename_search_directory)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Only show what would be renamed")
+    mode.add_argument("--yes", action="store_true", help="Rename without asking (no preview first)")
+    return parser.parse_args(argv)
+
+
+def has_console() -> bool:
+    return console.is_interactive()
+
+
+def choose_directory(configured: str, args) -> str:
+    """--directory, else ask in the console (Enter keeps the configured folder)."""
+    if args.directory:
+        return args.directory
+    if not has_console():
+        return configured
+    print("\nPress Enter to use the above directory, or type a new path:")
+    return input().strip() or configured
+
+
+def _rename(fa_files, author_mappings) -> None:
+    print("\n" + "=" * 60)
+    print("RENAMING FILES")
+    print("=" * 60)
+    process_files(fa_files, author_mappings, dry_run=False)
+
+
+def _preview(fa_files, author_mappings) -> None:
+    print("\n" + "=" * 60)
+    print("DRY RUN - No files will be modified")
+    print("=" * 60)
+    process_files(fa_files, author_mappings, dry_run=True)
+
+
+def run_renames(fa_files, author_mappings, args) -> None:
+    """Preview and/or rename, as --dry-run/--yes say or as answered in the console."""
+    print(f"\nFound {len(fa_files)} files to process.")
+    if args.dry_run:
+        _preview(fa_files, author_mappings)
+        return
+    if args.yes:
+        _rename(fa_files, author_mappings)
+        return
+    if not has_console():
+        _preview(fa_files, author_mappings)
+        print("\nNothing was renamed: no console to confirm in. Pass --yes to rename.")
+        return
+
+    print("Do you want to do a DRY RUN first? (y/n): ", end='')
+    response = input().strip().lower()
+
+    if response in ['y', 'yes', '']:
+        _preview(fa_files, author_mappings)
+
+        print("\nDo you want to proceed with actual renaming? (y/n): ", end='')
+        response = input().strip().lower()
+
+        if response in ['y', 'yes']:
+            _rename(fa_files, author_mappings)
+        else:
+            print("Renaming cancelled.")
+    else:
+        _rename(fa_files, author_mappings)
+
+
+def main(argv=None):
     """Main execution function."""
+    args = parse_args(argv)
     print("FurAffinity Author Name to ID Renamer")
     print("=" * 60)
 
@@ -211,11 +287,7 @@ def main(argv=None):  # fff: argv accepted for the CLI; no options
     print(f"  Database: {config['database']['host']}")
     print(f"  Search directory: {search_directory}")
 
-    # Ask user to confirm or override directory
-    print("\nPress Enter to use the above directory, or type a new path:")
-    user_input = input().strip()
-    if user_input:
-        search_directory = user_input
+    search_directory = choose_directory(search_directory, args)
 
     # Connect to database
     print("\nConnecting to database...")
@@ -248,32 +320,7 @@ def main(argv=None):  # fff: argv accepted for the CLI; no options
             print("No files found with '-FA-' in their name. Exiting.")
             return
 
-        # Ask user if they want to do a dry run first
-        print(f"\nFound {len(fa_files)} files to process.")
-        print("Do you want to do a DRY RUN first? (y/n): ", end='')
-        response = input().strip().lower()
-
-        if response in ['y', 'yes', '']:
-            print("\n" + "=" * 60)
-            print("DRY RUN - No files will be modified")
-            print("=" * 60)
-            process_files(fa_files, author_mappings, dry_run=True)
-
-            print("\nDo you want to proceed with actual renaming? (y/n): ", end='')
-            response = input().strip().lower()
-
-            if response in ['y', 'yes']:
-                print("\n" + "=" * 60)
-                print("RENAMING FILES")
-                print("=" * 60)
-                process_files(fa_files, author_mappings, dry_run=False)
-            else:
-                print("Renaming cancelled.")
-        else:
-            print("\n" + "=" * 60)
-            print("RENAMING FILES")
-            print("=" * 60)
-            process_files(fa_files, author_mappings, dry_run=False)
+        run_renames(fa_files, author_mappings, args)
 
     finally:
         # Close database connection
