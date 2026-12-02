@@ -15,6 +15,19 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 The version lives in `fff/__init__.py` (`fff --version` prints it). `pyproject.toml` reads it
 from there, and a test checks that the newest entry here matches it.
 
+## [1.37.1] - 2026-12-02
+
+### Fixed
+- Files by favourite artists no longer move back and forth between a tag folder and the
+  artist's folder on every sort run. Since 1.35.0 the artist sort ignored each tag rule's
+  `exclude_favorite_artists` setting ("Allow Files from Fav Artists" in the GUI) and pulled
+  favourite-artist files out of every tag folder. The tag sort still followed the setting, so
+  for a rule with "Allow Files from Fav Artists" ticked, each run moved the files into the tag
+  folder and then back to the artist folder. The artist sort follows each rule's setting
+  again: ticked, the files stay in the tag folder; unticked, they go to the artist's folder.
+- `fff sort tag-sort` and `fff sort pool-sort` no longer crash. They read a setting that was
+  never added to the config. `--exclude-favorite-artists` works as it did before 1.35.0.
+
 ## [1.37.0] - 2026-11-30
 
 ### Added

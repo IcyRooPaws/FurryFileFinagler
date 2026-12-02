@@ -138,19 +138,16 @@ class ArtistManager:
 
         return archive_dirs
 
-    def _sort_favorites_by_artist(self):
-        """Global tag_sorting.yaml choice: True = artist folder wins, False = tag folder wins."""
-        getter = getattr(self.config, "sort_favorite_artists_by_artist", None)
-        if not callable(getter):
-            return True
-        try:
-            return bool(getter())
-        except Exception as e:
-            logger.warning("Could not read sort_favorite_artists_by_artist: %s", e)
-            return True
+    def _get_tag_sort_rule_dirs(self, exclude_favorite_artists):
+        """Return the destination directories of the tag/pool sorting rules whose
+        ``exclude_favorite_artists`` flag equals *exclude_favorite_artists*.
 
-    def _get_tag_sort_rule_dirs(self):
-        """Return the destination directories of every enabled tag/pool sorting rule."""
+        The flag is read per rule with the same default (False) the tag sorter
+        uses in ``workflow.py``, so the artist scan and the tag sort always agree
+        on who owns a favourite artist's file:
+          True  = sort by artist: the artist scan pulls their files out of the folder
+          False = sort by tag:    the artist scan leaves the folder alone
+        """
         if not hasattr(self.config, "get_tag_sorting_rules"):
             return []
 
@@ -172,6 +169,9 @@ class ArtistManager:
         seen = set()
         for rule in rules:
             if not isinstance(rule, dict):
+                continue
+
+            if bool(rule.get("exclude_favorite_artists", False)) != exclude_favorite_artists:
                 continue
 
             folder_name = rule.get("folder_name")
@@ -196,11 +196,9 @@ class ArtistManager:
         return paths
 
     def _get_tag_sort_exclude_dirs(self):
-        """Tag-sort folders the artist scan should pull favourite artists out of.
-
-        All rule folders when favourite artists are sorted by artist, otherwise none.
-        """
-        return self._get_tag_sort_rule_dirs() if self._sort_favorites_by_artist() else []
+        """Tag-sort folders the artist scan should pull favourite artists out of:
+        those of rules with exclude_favorite_artists true (sort by artist)."""
+        return self._get_tag_sort_rule_dirs(exclude_favorite_artists=True)
 
     def _resolve_file_path_case_insensitive(self, file_path, file_name):
         """
@@ -296,12 +294,10 @@ class ArtistManager:
         return False
 
     def _get_tag_sort_include_dirs(self):
-        """Tag-sort folders the artist scan must skip.
-
-        All rule folders when favourite artists are sorted by tag (the user wants
-        their files to stay in those tag folders), otherwise none.
-        """
-        return [] if self._sort_favorites_by_artist() else self._get_tag_sort_rule_dirs()
+        """Tag-sort folders the artist scan must skip: those of rules with
+        exclude_favorite_artists false (sort by tag — "Allow Files from Fav
+        Artists" ticked in the GUI), whose favourite-artist files stay put."""
+        return self._get_tag_sort_rule_dirs(exclude_favorite_artists=False)
 
     def _load_favorite_artists(self):
         """Load favorite artists from artists.yaml.
@@ -387,8 +383,8 @@ class ArtistManager:
             if archived_fav_dir:
                 extra_exclude_dirs.append(normalize_path(os.path.abspath(archived_fav_dir)))
 
-            # Also exclude tag/pool sorting destinations when favourite artists are
-            # sorted by tag (sort_favorite_artists_by_artist=False) — the user
+            # Also exclude tag/pool sorting destinations of rules that sort
+            # favourite artists by tag (exclude_favorite_artists=False) — the user
             # wants favorite-artist content to stay there rather than being pulled
             # into the artist folder. The filesystem-walk fallback already honors
             # this via _get_tag_sort_include_dirs(); the DB-backed path needs the
@@ -823,14 +819,14 @@ class ArtistManager:
         tag_exclude_dirs = self._get_tag_sort_exclude_dirs() or []
         tag_include_dirs = self._get_tag_sort_include_dirs() or []
         if tag_exclude_dirs:
-            print(f"[TAG] Favourite artists sorted by ARTIST — tag-sort directories to scan: {len(tag_exclude_dirs)}")
+            print(f"[TAG] Tag-sort directories sorting fav artists by ARTIST (scanned): {len(tag_exclude_dirs)}")
             for d in tag_exclude_dirs:
                 print(f"   [TAG] {d}")
         else:
-            print("[TAG] No tag-sort directories to scan for favourite artists")
+            print("[TAG] No tag-sort directories sort fav artists by artist")
 
         if tag_include_dirs:
-            print(f"[TAG] Favourite artists sorted by TAG — tag-sort directories skipped: {len(tag_include_dirs)}")
+            print(f"[TAG] Tag-sort directories sorting fav artists by TAG (skipped): {len(tag_include_dirs)}")
             for d in tag_include_dirs:
                 print(f"   [TAG-SKIP] {d}")
 
