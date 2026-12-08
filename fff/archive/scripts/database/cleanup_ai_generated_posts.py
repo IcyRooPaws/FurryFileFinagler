@@ -32,6 +32,7 @@ from fff.archive.db import connect_to_mysql, create_tables_if_not_exists
 from fff.archive.fa_unfavorite import unfavorite_fa_sources
 from fff.archive.scripts.favorites.remove_ai_tagged_posts import log_ai_artists
 from fff.archive.post_files import trash_post_files
+from fff.common import run_report
 
 def setup_logging():
     """Setup logging."""
@@ -454,6 +455,11 @@ def cleanup_ai_generated_posts(conn, e621_config, delete_files=False, dry_run=Tr
         delete_posts_from_db(conn, post_ids)
         stats['posts_deleted'] = len(post_ids)
         logging.info(f"Database cleanup complete: {stats['posts_deleted']} posts deleted")
+        removed = set(post_ids)
+        for post in ai_posts:
+            if post['id'] in removed:
+                run_report.item("Removed as AI", post_id=post['id'], artist=post.get('artist_names') or '',
+                                reason=f"deleted on e621: {post.get('deletion_reason') or ''}")
     except Exception as e:
         logging.error(f"Database deletion failed: {e}")
         return stats

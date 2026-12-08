@@ -31,7 +31,7 @@ from fff.clients.e621 import (  # noqa: F401  (re-exported for callers of the or
     keep_local_file_as_post,
 )
 from fff.common import config as fff_config
-from fff.common import db
+from fff.common import db, run_report
 from fff.common.logging import logged_command
 from fff.common.timestamps import copy_file_times as _copy_file_times
 from fff.fluffle import ops
@@ -97,6 +97,11 @@ def get_images_with_e621_matches(connection: mysql.connector.connection.MySQLCon
         return []
 
 
+def _post_url(numeric_id) -> str:
+    return f"https://e621.net/posts/{numeric_id}"
+
+
+@run_report.step("Process e621 matches")
 def process_single_image(image_path: Path, post_id: str, config: Dict[str, Any],
                         download_dir: Path = None, source_found_dir: Path = None,
                         favorites_cache: set = None, base_search_dir: Path = None,
@@ -179,9 +184,13 @@ def process_single_image(image_path: Path, post_id: str, config: Dict[str, Any],
             print("    Adding to e621 favorites...", end=" ", flush=True)
             if add_to_favorites(numeric_id, login, api_key, user_agent, favorites_cache):
                 print("[OK] Successfully added to favorites")
+                run_report.count("Favorited on e621")
+                run_report.item("Favorited on e621", file=image_path.name, post=numeric_id,
+                                url=_post_url(numeric_id))
                 time.sleep(request_delay)
             else:
                 print("[ERROR] Failed to add to favorites")
+                run_report.count("Failed to favorite on e621")
         else:
             print("    Skipping favorite (auto_favorite disabled)")
 
@@ -195,6 +204,7 @@ def process_single_image(image_path: Path, post_id: str, config: Dict[str, Any],
 
     if not post_data:
         print("[ERROR]")
+        run_report.count("Could not fetch e621 post")
         return False
 
     print("[OK]")
@@ -204,12 +214,16 @@ def process_single_image(image_path: Path, post_id: str, config: Dict[str, Any],
         blacklisted_tags = check_blacklisted_tags(post_data, blacklist)
         if blacklisted_tags:
             print(f"    [WARNING] Post contains blacklisted tags: {', '.join(blacklisted_tags)}")
+            run_report.count("Blacklisted (e621)")
+            run_report.item("Blacklisted", file=image_path.name, site="e621", url=_post_url(numeric_id),
+                            tags=", ".join(blacklisted_tags))
 
             # Remove from favorites if it's favorited
             if is_fav:
                 print("    Removing from e621 favorites...", end=" ", flush=True)
                 if remove_from_favorites(numeric_id, login, api_key, user_agent, favorites_cache):
                     print("[OK]")
+                    run_report.count("Removed from e621 favorites")
                     time.sleep(request_delay)
                 else:
                     print("[ERROR]")
@@ -233,6 +247,9 @@ def process_single_image(image_path: Path, post_id: str, config: Dict[str, Any],
             print("[ERROR]")
             return False
         print(f"[OK] -> {kept_path.name}")
+        run_report.count("Deleted on e621 (local file kept)")
+        run_report.item("Source deleted", file=original_path.name, site="e621", url=_post_url(numeric_id),
+                        kept_as=kept_path.name)
         if replace_with_source:
             print("    Copying renamed file back to original location...", end=" ", flush=True)
             try:
@@ -251,9 +268,14 @@ def process_single_image(image_path: Path, post_id: str, config: Dict[str, Any],
 
     if not downloaded_path:
         print("[ERROR]")
+        run_report.count("Download failed (e621)")
+        run_report.item("Download failed", file=image_path.name, site="e621", url=_post_url(numeric_id))
         return False
 
     print(f"[OK] -> {downloaded_path.name}")
+    run_report.count("Downloaded (e621)")
+    run_report.item("Downloaded", file=image_path.name, site="e621", url=_post_url(numeric_id),
+                    saved_as=str(downloaded_path))
 
     # Save the original path before any moves
     original_path = Path(str(image_path))
@@ -265,6 +287,7 @@ def process_single_image(image_path: Path, post_id: str, config: Dict[str, Any],
     if downloaded_size < original_size:
         print(f"    [i] Downloaded file is smaller ({downloaded_size:,} vs {original_size:,} bytes)")
         print("    Using current file with new filename...")
+        run_report.count("Kept local file (download was smaller)")
 
         # Generate the new filename for the original
         new_filename = downloaded_path.name

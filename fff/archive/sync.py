@@ -16,6 +16,11 @@ from fff.archive.ai_processing import run_ai_processing
 from fff.archive.fa_unfavorite import retry_pending_fa_unfavorites, unfavorite_fa_sources
 from fff.archive.download import ensure_download_folder, download_missing_files, generate_media_hash
 from fff.archive.file_verification import verify_and_update_files
+from fff.common import run_report
+
+# The daily report lists new favorites by name; a first sync adds the whole collection at once,
+# and past this many only the count is reported.
+NEW_FAVORITE_ITEMS = 500
 
 def get_unfavorited_posts(conn, current_favorite_ids):
     """Get detailed information about posts in DB but not in current favorites."""
@@ -153,6 +158,7 @@ def handle_unfavorited_posts(conn, current_favorite_ids, e621_config):
         return
 
     logging.info(f"Found {len(unfavorited_posts)} posts in database that are no longer in favorites.")
+    run_report.value("Unfavorited posts found", len(unfavorited_posts))
 
     # A partial favorites list (a fetch cut short, a bad response) makes every post missing from
     # it look unfavorited. Real unfavorites come a few at a time; refuse an implausible number.
@@ -176,6 +182,8 @@ def handle_unfavorited_posts(conn, current_favorite_ids, e621_config):
             destination = archive_paths.unfavorited_directory()
             result = move_post_files(conn, post_ids, destination, reason="unfavorited")
             logging.info("Moved %s files of unfavorited posts to %s", result["moved"], destination)
+            run_report.count("Files moved to the unfavorited folder", result["moved"])
+            run_report.count("Files that could not be moved", result["failed"])
             if result["failed"]:
                 logging.warning("Failed to move %s files; their posts stay in the database and are "
                                 "retried on the next run", result["failed"])
@@ -184,9 +192,16 @@ def handle_unfavorited_posts(conn, current_favorite_ids, e621_config):
             logging.info("Leaving files of unfavorited posts in place (delete_unfavorited_files: false)")
 
         # Unfavorite their FA sources while source_links still exist, then delete from the database
-        unfavorite_fa_sources(conn, post_ids, e621_config)
+        fa_unfavorited = unfavorite_fa_sources(conn, post_ids, e621_config)
+        run_report.count("FA submissions unfavorited", fa_unfavorited)
         delete_posts_from_db(conn, post_ids)
         logging.info(f"Deleted {len(post_ids)} unfavorited posts from database")
+        run_report.count("Unfavorited posts removed", len(post_ids))
+        removed = set(post_ids)
+        for post in unfavorited_posts:
+            if post['id'] in removed:
+                run_report.item("Unfavorited", post_id=post['id'], file_name=post.get('file_name'),
+                                rating=post.get('rating'))
     else:
         logging.error("Failed to archive unfavorited posts information - skipping deletion for safety")
 
@@ -244,6 +259,72 @@ def run_external_fa_source_sync():
     logging.info("External FA sync completed successfully")
     return True
 
+
+# --- what the sync reports to the ``fff daily`` report (fff.common.run_report) -------------------
+# Each of these only reads values the sync already has, and never raises.
+
+_METADATA_CHANGES = {
+    "rating": "Ratings changed",
+    "md5": "MD5s filled in",
+    "file_url": "File URLs changed",
+    "updated_at": "Update times changed",
+    "sources": "Posts with new sources",
+    "pools": "Pool memberships changed",
+    "relationships": "Relationships changed",
+}
+
+
+def _report_new_favorite(post) -> None:
+    try:
+        tags = post.get("tags")
+        artists = tags.get("artist") if isinstance(tags, dict) else None
+        run_report.item("New favorite", post_id=post.get("id"),
+                        artist=", ".join(artists) if isinstance(artists, list) else "",
+                        rating=post.get("rating"),
+                        deleted=bool((post.get("flags") or {}).get("deleted")))
+    except Exception:
+        pass
+
+
+def _report_metadata_changes(metadata) -> None:
+    """Counts from sync_changed_post_metadata (restored posts are reported by metadata_sync)."""
+    try:
+        run_report.value("Posts compared with e621", metadata.get("compared", 0))
+        for key, name in _METADATA_CHANGES.items():
+            run_report.count(name, metadata.get(key, 0))
+        run_report.count("Files changed on e621", len(metadata.get("file_changed") or ()))
+    except Exception:
+        pass
+
+
+def _report_replaced_files(stats) -> None:
+    try:
+        run_report.count("Files replaced", stats.get("replaced", 0))
+        run_report.count("Already e621's current file", stats.get("md5_refreshed", 0))
+        run_report.count("Replacements skipped", stats.get("skipped", 0))
+        run_report.count("Replacements failed", stats.get("failed", 0))
+    except Exception:
+        pass
+
+
+def _report_path_repair(stats) -> None:
+    try:
+        run_report.count("Missing files found", stats.get("missing", 0))
+        run_report.count("Broken paths repaired", stats.get("repaired", 0))
+        run_report.count("Marked for redownload", stats.get("not_found", 0))
+    except Exception:
+        pass
+
+
+def _report_artist_renames(stats) -> None:
+    try:
+        run_report.count("Filenames updated", stats.get("renamed", 0))
+        run_report.count("Filename updates failed", stats.get("failed", 0))
+        run_report.count("File name column fixed", stats.get("file_name_column_fixed", 0))
+    except Exception:
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='E621 Favorites Archive Manager')
     parser.add_argument('--skip-favorites', action='store_true',
@@ -294,312 +375,356 @@ def main(argv=None):
         logging.info("Ingest-only mode enabled - file path updates and deletions will be skipped")
 
     favorite_posts = []
-    if args.skip_favorites:
-        logging.info("Skipping API call to fetch favorites (--skip-favorites flag set)")
-    else:
-        # Check if any temp files are stale - if so, delete ALL and force fresh fetch
-        stale_cleaned = check_and_cleanup_stale_responses(e621_config, max_age_minutes=15)
+    with run_report.step("Fetch favorites"):
+        if args.skip_favorites:
+            logging.info("Skipping API call to fetch favorites (--skip-favorites flag set)")
+        else:
+            # Check if any temp files are stale - if so, delete ALL and force fresh fetch
+            stale_cleaned = check_and_cleanup_stale_responses(e621_config, max_age_minutes=15)
 
-        # Try recent cached responses first to avoid extra API calls (unless we just cleaned up)
-        if not stale_cleaned:
-            cached = load_recent_favorites_from_temp(e621_config, max_age_minutes=15)
-            if cached:
-                favorite_posts = cached
-                logging.info("Using cached favorites from temp responses (<=15 minutes old)")
+            # Try recent cached responses first to avoid extra API calls (unless we just cleaned up)
+            if not stale_cleaned:
+                cached = load_recent_favorites_from_temp(e621_config, max_age_minutes=15)
+                if cached:
+                    favorite_posts = cached
+                    logging.info("Using cached favorites from temp responses (<=15 minutes old)")
+                    run_report.value("Favorites source", "cached responses (<=15 minutes old)")
 
-        # Fetch fresh if no valid cache
-        if not favorite_posts:
-            try:
-                favorite_posts = fetch_favorites(e621_config)
-            except Exception as e:
-                logging.error("Error fetching favorites: %s", e)
-                sys.exit(1)
+            # Fetch fresh if no valid cache
+            if not favorite_posts:
+                try:
+                    favorite_posts = fetch_favorites(e621_config)
+                except Exception as e:
+                    logging.error("Error fetching favorites: %s", e)
+                    sys.exit(1)
+                run_report.value("Favorites source", "e621 API")
 
-    malformed = malformed_favorites(favorite_posts)
-    if malformed:
-        logging.error("%d of %d favorites arrived without an id or a deleted flag (first: %s). e621's response "
-                      "format may have changed; nothing was written. A missing flag would read as 'not deleted' "
-                      "and un-delete posts, and a missing post would look unfavorited.",
-                      len(malformed), len(favorite_posts), ", ".join(map(str, malformed[:5])))
-        conn.close()
-        sys.exit(1)
+        malformed = malformed_favorites(favorite_posts)
+        if malformed:
+            logging.error("%d of %d favorites arrived without an id or a deleted flag (first: %s). e621's response "
+                          "format may have changed; nothing was written. A missing flag would read as 'not deleted' "
+                          "and un-delete posts, and a missing post would look unfavorited.",
+                          len(malformed), len(favorite_posts), ", ".join(map(str, malformed[:5])))
+            conn.close()
+            sys.exit(1)
 
-    # Reverse to process older posts first. A favorite added while the pages were being fetched
-    # shifts the list and puts one post on two pages; keep each post once.
-    favorite_posts = list({post.get("id"): post for post in reversed(favorite_posts)}.values())
-    existing_posts = get_existing_posts_info(conn)
-    logging.info("Existing posts in DB: %s", len(existing_posts))
+        # Reverse to process older posts first. A favorite added while the pages were being fetched
+        # shifts the list and puts one post on two pages; keep each post once.
+        favorite_posts = list({post.get("id"): post for post in reversed(favorite_posts)}.values())
+        run_report.value("Favorites fetched", len(favorite_posts))
+        existing_posts = get_existing_posts_info(conn)
+        logging.info("Existing posts in DB: %s", len(existing_posts))
+        run_report.value("Posts in database before sync", len(existing_posts))
 
     download_files_flag = download_config.get("download_files", True)
 
-    # Process all favorites (including deleted posts with status:any)
-    # This will update metadata, deletion status, etc. for all posts
-    posts_to_process = []
-    skipped_posts = []  # file already on disk: only their tags are refreshed (below)
+    with run_report.step("Ingest new and changed posts"):
+        # Process all favorites (including deleted posts with status:any)
+        # This will update metadata, deletion status, etc. for all posts
+        posts_to_process = []
+        skipped_posts = []  # file already on disk: only their tags are refreshed (below)
+        new_favorites = 0
+        deleted_on_e621 = 0
 
-    for post in favorite_posts:
-        post_id = post.get("id")
-        post_is_deleted = bool(post.get("flags", {}).get("deleted", False))
-        if post_id in existing_posts:
-            if download_files_flag:
-                # When downloading files, check if file already exists
-                stored_path = existing_posts[post_id]
-                if stored_path and os.path.exists(stored_path) and not post_is_deleted:
-                    skipped_posts.append(post)
-                    continue
-        posts_to_process.append(post)
-    skipped_files_exist = len(skipped_posts)
-
-    logging.info("Skipped %s posts with existing files", skipped_files_exist)
-
-    logging.info("Found %s posts to process (including deleted posts).", len(posts_to_process))
-
-    # Process posts in bulk for better performance
-    batch_size = e621_config.get("bulk_processing_batch_size", 200)
-    total_processed = 0
-
-    logging.info("Using bulk processing with batch size: %s", batch_size)
-
-    for i in range(0, len(posts_to_process), batch_size):
-        batch = posts_to_process[i:i + batch_size]
-
-        # Prepare posts for bulk processing and generate media hashes
-        for post in batch:
-            post["local_file_path"] = None
-            # Generate media hash for existing files
-            generate_media_hash_for_post(post, existing_posts, mysql_config)
-
-        try:
-            # Bulk insert posts
-            insert_or_update_posts_bulk(conn, batch, commit=False)
-
-            # Bulk process artists and tags
-            process_artists_and_tags_bulk(conn, batch, commit=False)
-
-            # Bulk insert sources
-            insert_post_sources_bulk(conn, batch, commit=False)
-
-            # Bulk process pools
-            process_pools_bulk(conn, batch, commit=False)
-
-            # Bulk insert relationships
-            insert_post_relationships_bulk(conn, batch, commit=False)
-
-            # Commit the entire batch
-            conn.commit()
-
-            total_processed += len(batch)
-            logging.info("Processed batch of %s posts (%s/%s total)", len(batch), total_processed, len(posts_to_process))
-
-        except Exception as e:
-            logging.error("Error processing batch starting at index %s: %s", i, e)
-            # Fallback to individual processing for this batch
-            logging.info("Falling back to individual processing for batch...")
-            for post in batch:
-                post_id = post.get("id")
-                try:
-                    # Generate media hash for existing files
-                    generate_media_hash_for_post(post, existing_posts, mysql_config)
-
-                    insert_or_update_post(conn, post, commit=False)
-                    process_artists_and_tags(conn, post, commit=False)
-                    insert_post_sources(conn, post, commit=False)
-                    process_pools(conn, post, commit=False)
-                    insert_post_relationships(conn, post, commit=False)
-                except Exception as individual_error:
-                    logging.error("Error processing post %s: %s", post_id, individual_error)
-            conn.commit()
-            total_processed += len(batch)
-            logging.info("Completed fallback processing for batch (%s/%s total)", total_processed, len(posts_to_process))
-
-    # A post e621 has restored: the ingest above cleared its deleted flag but kept the old
-    # deletion date and reason. (The posts it skipped are checked just below.)
-    if posts_to_process:
-        try:
-            clear_restored_posts(conn, posts_to_process)
-        except Exception as e:
-            conn.rollback()
-            logging.error("Check for posts no longer deleted on e621 failed: %s", e)
-
-    # Posts skipped above still need e621 tag changes (added and removed tags/artists);
-    # only the ones whose tags differ from the database are rewritten.
-    all_ingested_pool_ids = set()
-    if skipped_posts:
-        tags_compared = False
-        try:
-            logging.info("Checking %s already-downloaded posts for tag changes...", len(skipped_posts))
-            sync_changed_post_tags(conn, skipped_posts)
-            tags_compared = True
-        except Exception as e:
-            conn.rollback()
-            logging.error("Tag refresh for already-downloaded posts failed: %s", e)
-
-        # ...and everything else e621 can change after a post was ingested: rating, sources,
-        # pools, relationships, a restored post, and the file itself (fff.archive.metadata_sync).
-        try:
-            logging.info("Checking %s already-downloaded posts for other changes on e621...", len(skipped_posts))
-            metadata = sync_changed_post_metadata(conn, skipped_posts)
-            all_ingested_pool_ids.update(metadata["new_pool_ids"])
-            if ingest_only_mode:
-                logging.info("Skipping files changed on e621 (ingest-only mode)")
+        for post in favorite_posts:
+            post_id = post.get("id")
+            post_is_deleted = bool(post.get("flags", {}).get("deleted", False))
+            if post_is_deleted:
+                deleted_on_e621 += 1
+            if post_id in existing_posts:
+                if download_files_flag:
+                    # When downloading files, check if file already exists
+                    stored_path = existing_posts[post_id]
+                    if stored_path and os.path.exists(stored_path) and not post_is_deleted:
+                        skipped_posts.append(post)
+                        continue
             else:
-                replace_changed_files(conn, metadata["file_changed"], e621_config, compared=metadata["compared"])
-            if tags_compared:
-                stamp_last_checked(conn, skipped_posts)
-        except Exception as e:
-            conn.rollback()
-            logging.error("Metadata refresh for already-downloaded posts failed: %s", e)
+                new_favorites += 1
+                if new_favorites <= NEW_FAVORITE_ITEMS:
+                    _report_new_favorite(post)
+            posts_to_process.append(post)
+        skipped_files_exist = len(skipped_posts)
 
-    # e621 moves tags between categories; the ingest only writes a tag's category once.
-    if favorite_posts:
-        try:
-            sync_tag_types(conn, favorite_posts)
-        except Exception as e:
-            conn.rollback()
-            logging.error("Tag category refresh failed: %s", e)
+        logging.info("Skipped %s posts with existing files", skipped_files_exist)
+
+        logging.info("Found %s posts to process (including deleted posts).", len(posts_to_process))
+        run_report.count("New favorites", new_favorites)
+        run_report.value("Favorites deleted on e621", deleted_on_e621)
+        run_report.value("Posts already on disk", skipped_files_exist)
+
+        # Process posts in bulk for better performance
+        batch_size = e621_config.get("bulk_processing_batch_size", 200)
+        total_processed = 0
+
+        logging.info("Using bulk processing with batch size: %s", batch_size)
+
+        for i in range(0, len(posts_to_process), batch_size):
+            batch = posts_to_process[i:i + batch_size]
+
+            # Prepare posts for bulk processing and generate media hashes
+            for post in batch:
+                post["local_file_path"] = None
+                # Generate media hash for existing files
+                generate_media_hash_for_post(post, existing_posts, mysql_config)
+
+            try:
+                # Bulk insert posts
+                insert_or_update_posts_bulk(conn, batch, commit=False)
+
+                # Bulk process artists and tags
+                process_artists_and_tags_bulk(conn, batch, commit=False)
+
+                # Bulk insert sources
+                insert_post_sources_bulk(conn, batch, commit=False)
+
+                # Bulk process pools
+                process_pools_bulk(conn, batch, commit=False)
+
+                # Bulk insert relationships
+                insert_post_relationships_bulk(conn, batch, commit=False)
+
+                # Commit the entire batch
+                conn.commit()
+
+                total_processed += len(batch)
+                logging.info("Processed batch of %s posts (%s/%s total)", len(batch), total_processed, len(posts_to_process))
+
+            except Exception as e:
+                logging.error("Error processing batch starting at index %s: %s", i, e)
+                # Fallback to individual processing for this batch
+                logging.info("Falling back to individual processing for batch...")
+                for post in batch:
+                    post_id = post.get("id")
+                    try:
+                        # Generate media hash for existing files
+                        generate_media_hash_for_post(post, existing_posts, mysql_config)
+
+                        insert_or_update_post(conn, post, commit=False)
+                        process_artists_and_tags(conn, post, commit=False)
+                        insert_post_sources(conn, post, commit=False)
+                        process_pools(conn, post, commit=False)
+                        insert_post_relationships(conn, post, commit=False)
+                    except Exception as individual_error:
+                        logging.error("Error processing post %s: %s", post_id, individual_error)
+                conn.commit()
+                total_processed += len(batch)
+                logging.info("Completed fallback processing for batch (%s/%s total)", total_processed, len(posts_to_process))
+        run_report.count("Posts ingested", total_processed)
+
+    with run_report.step("Update post metadata"):
+        # A post e621 has restored: the ingest above cleared its deleted flag but kept the old
+        # deletion date and reason. (The posts it skipped are checked just below.)
+        if posts_to_process:
+            try:
+                clear_restored_posts(conn, posts_to_process)
+            except Exception as e:
+                conn.rollback()
+                logging.error("Check for posts no longer deleted on e621 failed: %s", e)
+
+        # Posts skipped above still need e621 tag changes (added and removed tags/artists);
+        # only the ones whose tags differ from the database are rewritten.
+        all_ingested_pool_ids = set()
+        if skipped_posts:
+            tags_compared = False
+            try:
+                logging.info("Checking %s already-downloaded posts for tag changes...", len(skipped_posts))
+                tags_changed = sync_changed_post_tags(conn, skipped_posts)
+                tags_compared = True
+                run_report.count("Posts with tag changes", tags_changed)
+            except Exception as e:
+                conn.rollback()
+                logging.error("Tag refresh for already-downloaded posts failed: %s", e)
+
+            # ...and everything else e621 can change after a post was ingested: rating, sources,
+            # pools, relationships, a restored post, and the file itself (fff.archive.metadata_sync).
+            try:
+                logging.info("Checking %s already-downloaded posts for other changes on e621...", len(skipped_posts))
+                metadata = sync_changed_post_metadata(conn, skipped_posts)
+                _report_metadata_changes(metadata)
+                all_ingested_pool_ids.update(metadata["new_pool_ids"])
+                with run_report.step("Replaced files"):
+                    if ingest_only_mode:
+                        logging.info("Skipping files changed on e621 (ingest-only mode)")
+                    else:
+                        replaced = replace_changed_files(conn, metadata["file_changed"], e621_config,
+                                                         compared=metadata["compared"])
+                        _report_replaced_files(replaced)
+                if tags_compared:
+                    stamp_last_checked(conn, skipped_posts)
+            except Exception as e:
+                conn.rollback()
+                logging.error("Metadata refresh for already-downloaded posts failed: %s", e)
+
+        # e621 moves tags between categories; the ingest only writes a tag's category once.
+        if favorite_posts:
+            try:
+                run_report.count("Tag categories updated", sync_tag_types(conn, favorite_posts))
+            except Exception as e:
+                conn.rollback()
+                logging.error("Tag category refresh failed: %s", e)
 
     # Note: Deletion status is now handled automatically during post processing
     # since we include deleted posts in favorites with status:any parameter
 
-    # Fetch and store pool metadata for all pools touched in this run
-    for post in posts_to_process:
-        all_ingested_pool_ids.update(post.get("pools", []))
-    try:
-        # ...and any pool still without a name: a run that failed after linking it never fetched it.
-        all_ingested_pool_ids.update(get_pools_missing_metadata(conn))
-    except Exception as e:
-        logging.error("Could not list pools without metadata: %s", e)
-    if all_ingested_pool_ids:
+    with run_report.step("Pool metadata"):
+        # Fetch and store pool metadata for all pools touched in this run
+        for post in posts_to_process:
+            all_ingested_pool_ids.update(post.get("pools", []))
         try:
-            logging.info("Fetching metadata for %s pools...", len(all_ingested_pool_ids))
-            pool_metadata = fetch_pool_metadata(list(all_ingested_pool_ids), e621_config)
-            if pool_metadata:
-                upsert_pools_metadata_bulk(conn, list(pool_metadata.values()))
-                logging.info("Updated metadata for %s pools", len(pool_metadata))
+            # ...and any pool still without a name: a run that failed after linking it never fetched it.
+            all_ingested_pool_ids.update(get_pools_missing_metadata(conn))
         except Exception as e:
-            logging.error("Pool metadata fetch failed: %s", e)
+            logging.error("Could not list pools without metadata: %s", e)
+        if all_ingested_pool_ids:
+            try:
+                logging.info("Fetching metadata for %s pools...", len(all_ingested_pool_ids))
+                pool_metadata = fetch_pool_metadata(list(all_ingested_pool_ids), e621_config)
+                if pool_metadata:
+                    upsert_pools_metadata_bulk(conn, list(pool_metadata.values()))
+                    logging.info("Updated metadata for %s pools", len(pool_metadata))
+                    run_report.count("Pools updated", len(pool_metadata))
+            except Exception as e:
+                logging.error("Pool metadata fetch failed: %s", e)
 
-    # Backfill timestamps for posts that have NULL values (using cached API responses)
-    if not args.skip_favorites:
-        try:
-            logging.info("Backfilling missing timestamps from API responses...")
-            backfilled_timestamps = backfill_timestamps_from_api(conn, e621_config)
-            if backfilled_timestamps > 0:
-                logging.info(f"Backfilled timestamps for {backfilled_timestamps} posts")
-        except Exception as e:
-            logging.error("Timestamp backfill failed: %s", e)
-    else:
-        logging.info("Timestamp backfill skipped (--skip-favorites flag set)")
+    with run_report.step("Backfill missing data"):
+        # Backfill timestamps for posts that have NULL values (using cached API responses)
+        if not args.skip_favorites:
+            try:
+                logging.info("Backfilling missing timestamps from API responses...")
+                backfilled_timestamps = backfill_timestamps_from_api(conn, e621_config)
+                if backfilled_timestamps > 0:
+                    logging.info(f"Backfilled timestamps for {backfilled_timestamps} posts")
+                    run_report.count("Timestamps backfilled", backfilled_timestamps)
+            except Exception as e:
+                logging.error("Timestamp backfill failed: %s", e)
+        else:
+            logging.info("Timestamp backfill skipped (--skip-favorites flag set)")
 
-    # Backfill file_name for any legacy rows missing it (after artists linked)
-    backfill_missing_file_names(conn)
-    backfill_missing_file_types(conn)
+        # Backfill file_name for any legacy rows missing it (after artists linked)
+        backfill_missing_file_names(conn)
+        backfill_missing_file_types(conn)
 
     # Backfill missing file paths from image_sorting_hashes database *before* any downloads
     # Skip in ingest-only mode
-    if not ingest_only_mode:
-        try:
-            logging.info("Checking image_sorting_hashes database for missing file paths before downloading...")
-            backfilled_paths = backfill_missing_file_paths(conn, mysql_config)
-            if backfilled_paths > 0:
-                logging.info(f"Backfilled file paths for {backfilled_paths} posts from image_sorting_hashes database")
-        except Exception as e:
-            logging.error("File path backfill from image_sorting_hashes failed: %s", e)
+    with run_report.step("File path repair"):
+        if not ingest_only_mode:
+            try:
+                logging.info("Checking image_sorting_hashes database for missing file paths before downloading...")
+                backfilled_paths = backfill_missing_file_paths(conn, mysql_config)
+                if backfilled_paths > 0:
+                    logging.info(f"Backfilled file paths for {backfilled_paths} posts from image_sorting_hashes database")
+                    run_report.count("File paths backfilled", backfilled_paths)
+            except Exception as e:
+                logging.error("File path backfill from image_sorting_hashes failed: %s", e)
 
-        # Verify existing file paths and repair broken ones using image_sorting_hashes
-        try:
-            logging.info("Verifying file paths and repairing broken paths before downloading missing files...")
-            repair_stats = verify_and_repair_file_paths(conn, mysql_config)
-            if repair_stats['repaired'] > 0:
-                logging.info(f"Repaired {repair_stats['repaired']} broken file paths from image_sorting_hashes database")
-            if repair_stats['missing'] > 0:
-                if repair_stats['repaired'] > 0 and repair_stats['not_found'] > 0:
-                    logging.warning(f"Found {repair_stats['missing']} posts with missing files ({repair_stats['repaired']} repaired, {repair_stats['not_found']} marked for redownload)")
-                elif repair_stats['not_found'] > 0:
-                    logging.warning(f"Found {repair_stats['missing']} posts with missing files ({repair_stats['not_found']} marked for redownload)")
-                else:
-                    logging.info(f"Found {repair_stats['missing']} posts with missing files (all repaired)")
-        except Exception as e:
-            logging.error("File path verification and repair failed: %s", e)
-    else:
-        logging.info("Skipping file path backfill and repair (ingest-only mode)")
+            # Verify existing file paths and repair broken ones using image_sorting_hashes
+            try:
+                logging.info("Verifying file paths and repairing broken paths before downloading missing files...")
+                repair_stats = verify_and_repair_file_paths(conn, mysql_config)
+                _report_path_repair(repair_stats)
+                if repair_stats['repaired'] > 0:
+                    logging.info(f"Repaired {repair_stats['repaired']} broken file paths from image_sorting_hashes database")
+                if repair_stats['missing'] > 0:
+                    if repair_stats['repaired'] > 0 and repair_stats['not_found'] > 0:
+                        logging.warning(f"Found {repair_stats['missing']} posts with missing files ({repair_stats['repaired']} repaired, {repair_stats['not_found']} marked for redownload)")
+                    elif repair_stats['not_found'] > 0:
+                        logging.warning(f"Found {repair_stats['missing']} posts with missing files ({repair_stats['not_found']} marked for redownload)")
+                    else:
+                        logging.info(f"Found {repair_stats['missing']} posts with missing files (all repaired)")
+            except Exception as e:
+                logging.error("File path verification and repair failed: %s", e)
+        else:
+            logging.info("Skipping file path backfill and repair (ingest-only mode)")
 
     # Only verify / download missing files if enabled, *after* we've tried to reuse existing files
     if download_files_flag:
-        verify_and_update_files(conn, download_config, e621_config)
+        with run_report.step("Source verification"):
+            verify_and_update_files(conn, download_config, e621_config)
 
     # Backfill media hashes for existing files that don't have them yet
-    try:
-        media_hash_config = config.get("media_hasher", {})
-        if media_hash_config.get("backfill_enabled", True):
-            batch_size = media_hash_config.get("backfill_batch_size", 100)
-            backfilled_count = backfill_media_hashes(conn, batch_size, mysql_config)
-            if backfilled_count > 0:
-                logging.info(f"Backfilled media hashes for {backfilled_count} files")
-    except Exception as e:
-        logging.error("Media hash backfill failed: %s", e)
+    with run_report.step("Media hash backfill"):
+        try:
+            media_hash_config = config.get("media_hasher", {})
+            if media_hash_config.get("backfill_enabled", True):
+                batch_size = media_hash_config.get("backfill_batch_size", 100)
+                backfilled_count = backfill_media_hashes(conn, batch_size, mysql_config)
+                if backfilled_count > 0:
+                    logging.info(f"Backfilled media hashes for {backfilled_count} files")
+                    run_report.count("Media hashes backfilled", backfilled_count)
+        except Exception as e:
+            logging.error("Media hash backfill failed: %s", e)
 
     # Backfill missing source links (only for posts without any sources stored yet) - done last
-    try:
-        backfill_missing_sources(conn, e621_config)
-    except Exception as e:
-        logging.error("Source links backfill failed: %s", e)
-
-    # Log deleted posts statistics
-    deleted_count = get_deleted_posts_count(conn)
-    if deleted_count > 0:
-        logging.info("Total deleted posts in database: %s", deleted_count)
-
-    # Backfill deletion reasons for deleted posts missing them
-    missing_reasons = get_deleted_posts_missing_reason(conn)
-    if missing_reasons > 0:
-        logging.info("Found %s deleted posts missing deletion_reason; running backfill...", missing_reasons)
+    with run_report.step("Source links backfill"):
         try:
-            backfill_deletion_reasons(config, max_posts=missing_reasons)
+            run_report.count("Source links added", backfill_missing_sources(conn, e621_config))
         except Exception as e:
-            logging.error("Deletion reason backfill failed: %s", e)
+            logging.error("Source links backfill failed: %s", e)
+
+    with run_report.step("Deleted-post check"):
+        # Log deleted posts statistics
+        deleted_count = get_deleted_posts_count(conn)
+        if deleted_count > 0:
+            logging.info("Total deleted posts in database: %s", deleted_count)
+        run_report.value("Deleted posts in database", deleted_count)
+
+        # Backfill deletion reasons for deleted posts missing them
+        missing_reasons = get_deleted_posts_missing_reason(conn)
+        if missing_reasons > 0:
+            logging.info("Found %s deleted posts missing deletion_reason; running backfill...", missing_reasons)
+            run_report.count("Deleted posts missing a reason", missing_reasons)
+            try:
+                backfill_deletion_reasons(config, max_posts=missing_reasons)
+            except Exception as e:
+                logging.error("Deletion reason backfill failed: %s", e)
 
     # Retry FA unfavorites that failed on earlier runs (their e621 posts are already gone)
-    retry_pending_fa_unfavorites(conn, e621_config)
+    with run_report.step("FA unfavorite retries"):
+        run_report.count("FA unfavorites retried", retry_pending_fa_unfavorites(conn, e621_config))
 
     # Check for posts that are no longer in favorites (if enabled)
     # Skip if ingest_only_mode is enabled or if API fetch was skipped
-    if ingest_only_mode:
-        logging.info("Skipping unfavorited posts check and deletion (ingest-only mode)")
-    elif e621_config.get("check_unfavorited_posts", True) and not args.skip_favorites:
-        try:
-            current_favorite_ids = {post.get("id") for post in favorite_posts if post.get("id")}
-            handle_unfavorited_posts(conn, current_favorite_ids, e621_config)
-        except Exception as e:
-            logging.error("Failed to handle unfavorited posts: %s", e)
-    elif args.skip_favorites:
-        logging.info("Unfavorited posts check skipped (--skip-favorites flag set)")
-    else:
-        logging.info("Unfavorited posts check is disabled in configuration")
+    with run_report.step("Unfavorited posts"):
+        if ingest_only_mode:
+            logging.info("Skipping unfavorited posts check and deletion (ingest-only mode)")
+        elif e621_config.get("check_unfavorited_posts", True) and not args.skip_favorites:
+            try:
+                current_favorite_ids = {post.get("id") for post in favorite_posts if post.get("id")}
+                handle_unfavorited_posts(conn, current_favorite_ids, e621_config)
+            except Exception as e:
+                logging.error("Failed to handle unfavorited posts: %s", e)
+        elif args.skip_favorites:
+            logging.info("Unfavorited posts check skipped (--skip-favorites flag set)")
+        else:
+            logging.info("Unfavorited posts check is disabled in configuration")
 
     # Download missing files (after all other processes)
-    if download_config.get("download_missing_files", False):
-        try:
-            logging.info("Starting download of missing files...")
-            download_missing_files(conn, download_config, e621_config, mysql_config)
-        except Exception as e:
-            logging.error("Failed to download missing files: %s", e)
-    else:
-        logging.info("Missing files download is disabled in configuration")
+    with run_report.step("Download missing files"):
+        if download_config.get("download_missing_files", False):
+            try:
+                logging.info("Starting download of missing files...")
+                download_missing_files(conn, download_config, e621_config, mysql_config)
+            except Exception as e:
+                logging.error("Failed to download missing files: %s", e)
+        else:
+            logging.info("Missing files download is disabled in configuration")
 
     # Update artist names in file names (if enabled)
-    if e621_config.get("update_artist_filenames", False):
-        try:
-            logging.info("Checking for files that need artist name updates...")
-            artist_update_stats = check_and_update_file_artist_names(conn, batch_limit=None, dry_run=False)
-            if artist_update_stats["renamed"] > 0:
-                logging.info(f"Updated {artist_update_stats['renamed']} file names with correct artist names")
-        except Exception as e:
-            logging.error("Failed to update artist file names: %s", e)
-    else:
-        logging.info("Artist filename updates are disabled in configuration")
+    with run_report.step("Artist filename updates"):
+        if e621_config.get("update_artist_filenames", False):
+            try:
+                logging.info("Checking for files that need artist name updates...")
+                artist_update_stats = check_and_update_file_artist_names(conn, batch_limit=None, dry_run=False)
+                _report_artist_renames(artist_update_stats)
+                if artist_update_stats["renamed"] > 0:
+                    logging.info(f"Updated {artist_update_stats['renamed']} file names with correct artist names")
+            except Exception as e:
+                logging.error("Failed to update artist file names: %s", e)
+        else:
+            logging.info("Artist filename updates are disabled in configuration")
 
-    # AI post processing (AI-deleted cleanup, AI tags, flagged AI artists)
+    # AI post processing (AI-deleted cleanup, AI tags, flagged AI artists); its report step is
+    # "AI post processing" (fff.archive.ai_processing)
     if args.skip_ai:
         logging.info("AI post processing skipped (--skip-ai flag set)")
     else:
@@ -608,7 +733,8 @@ def main(argv=None):
     conn.close()
 
     # Run external FA source sync as the final step.
-    run_external_fa_source_sync()
+    with run_report.step("External FA source sync"):
+        run_external_fa_source_sync()
 
     logging.info("Processing complete.")
     sys.exit(0)

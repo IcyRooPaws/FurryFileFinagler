@@ -26,6 +26,7 @@ from fff.clients.fuzzysearch import search_image_fuzzysearch
 from fff.common import config as fff_config
 from fff.common import db
 from fff.common import paths
+from fff.common import run_report
 from fff.common.logging import logged_command
 from fff.common.single_instance import exclusive_command
 from fff.common.naming import sanitize_filename_component
@@ -51,6 +52,44 @@ def move_to_not_found(image_path: Path, not_found_dir: Path,
     """Move image to not_found (or deleted_source) directory when no matches are found (logged)."""
     return ops.move_to_directory(image_path, not_found_dir, base_search_dir, preserve_structure,
                                  reason=reason, error_label="Error moving file")
+
+
+_SITE_LABELS = {'e621': 'e621', 'furaffinity': 'FurAffinity'}
+_POST_URLS = {'e621': "https://e621.net/posts/{}", 'furaffinity': "https://www.furaffinity.net/view/{}/"}
+
+
+def _exact_match_url(exact_matches: List[Dict[str, Any]], platform: str) -> str:
+    """The URL of the first exact reverse-search match on ``platform`` ('' if none)."""
+    for match in exact_matches:
+        if isinstance(match, dict) and str(match.get('platform', '')).lower() == platform:
+            return match.get('url') or ''
+    return ''
+
+
+def _report_source(image_path: Path, platform, post_id=None, url: str = '', via: str = "reverse search") -> None:
+    """Record a source found for an image in the ``fff daily`` report (no-op otherwise)."""
+    try:
+        platform = str(platform or 'unknown').lower()
+        label = _SITE_LABELS.get(platform)
+        if not url and post_id and platform in _POST_URLS:
+            url = _POST_URLS[platform].format(str(post_id).split('_')[-1])
+        run_report.count(f"Sources found ({label or 'other sites'})")
+        run_report.item("Source found", file=Path(image_path).name, site=label or platform, url=url or '', via=via)
+    except Exception:  # the report must never change what the search does
+        pass
+
+
+def _report_no_source(image_path: Path) -> None:
+    run_report.count("No source found")
+    run_report.item("No source found", file=getattr(image_path, 'name', str(image_path)))
+
+
+def _in_folder_steps(images: List[Path], folder_of: Dict[Path, str]):
+    """Enumerate ``images`` (from 1), each one handled inside the report step of the folder it
+    was found in ("Search: <folder>"), so what happens to it is grouped by folder."""
+    for index, image_path in enumerate(images, 1):
+        with run_report.step(f"Search: {folder_of.get(image_path, image_path.parent)}"):
+            yield index, image_path
 
 
 def ensure_directories_exist(config: Dict[str, Any]) -> None:
@@ -943,6 +982,7 @@ def main(argv=None):
 
     # Scan all configured directories
     image_files = []
+    folder_of = {}  # image -> the configured folder it was found in (for the report's steps)
     for image_directory in image_directories:
         print(f"Directory: {image_directory}")
         if recursive_search:
@@ -954,6 +994,10 @@ def main(argv=None):
         dir_files = get_image_files(image_directory, file_extensions, recursive_search, exclude_dirs, ignore_filename_filter)
         image_files.extend(dir_files)
         print(f"  Found {len(dir_files)} images in this directory")
+        for file_path in dir_files:
+            folder_of.setdefault(file_path, image_directory)
+        with run_report.step(f"Search: {image_directory}"):
+            run_report.count("Images found", len(dir_files))
 
     print(f"\nTotal images found across all directories: {len(image_files)}")
 
@@ -984,6 +1028,7 @@ def main(argv=None):
         # Normal mode: skip already processed files
         remaining_images = [img for img in image_files if img.name not in processed_images]
         reprocess_images = set()
+        run_report.count("Skipped (searched before)", len(image_files) - len(remaining_images))
 
         print(f"Found {len(image_files)} image file(s)")
         if processed_images:
@@ -1049,11 +1094,12 @@ def main(argv=None):
     other_processed = 0
     fuzzysearch_processed = 0
 
-    for i, image_path in enumerate(remaining_images, 1):
+    for i, image_path in _in_folder_steps(remaining_images, folder_of):
         # Skip if file no longer exists
         if not image_path.exists():
             print(f"[{i}/{len(remaining_images)}]")
             print(f"  Skipping: {image_path.name} (file no longer exists)\n")
+            run_report.count("Skipped (file no longer exists)")
             continue
 
         # If reprocessing this file, delete old link entries first
@@ -1065,6 +1111,7 @@ def main(argv=None):
             print("  (REPROCESSING)")
 
         # Search using reverse search API
+        run_report.count("Images searched")
         results = search_image_fluffle(image_path, limit=max_results)
 
         if results:
@@ -1088,6 +1135,8 @@ def main(argv=None):
                 fa_post_id = None
                 image_id = None
 
+            if not success:
+                run_report.count("Could not store search results")
             if success:
                 successful_searches += 1
 
@@ -1106,6 +1155,8 @@ def main(argv=None):
                 # Process e621 match if found
                 if e621_post_id and process_single_image:
                     print("    -> e621 match found, processing...")
+                    _report_source(image_path, 'e621', e621_post_id,
+                                   _exact_match_url(exact_match_entries, 'e621'))
                     try:
                         if process_single_image(image_path, e621_post_id, config,
                                                favorites_cache=favorites_cache,
@@ -1129,6 +1180,8 @@ def main(argv=None):
                                 if str(match.get('id', '')).replace('furAffinity_', '').replace('fa_', '') == numeric_fa_id:
                                     fa_match_data = match
                                     break
+                        _report_source(image_path, 'furaffinity', numeric_fa_id,
+                                       _exact_match_url([fa_match_data] if fa_match_data else [], 'furaffinity'))
 
                         fa_result = process_single_fa_image(image_path, numeric_fa_id, config,
                                                    cookies=fa_cookies,
@@ -1168,6 +1221,7 @@ def main(argv=None):
 
                     if not e621_post_id and not fa_post_id and fuzzysearch_enabled and fuzzysearch_api_key:
                         print("    -> No e621/FA match from reverse search, trying FuzzySearch...")
+                        run_report.count("Searched with FuzzySearch")
                         fuzzy_results = search_image_fuzzysearch(image_path, fuzzysearch_api_key, fuzzysearch_distance)
 
                         if fuzzy_results:
@@ -1197,6 +1251,7 @@ def main(argv=None):
                                             fuzzysearch_processed += 1
                                             fuzzy_e621_found = True
                                             print("    [OK] e621 processing complete (via FuzzySearch)")
+                                            _report_source(image_path, 'e621', e621_id, via="FuzzySearch")
                                             break  # Stop after first successful e621 match
                                     except Exception as e:
                                         print(f"    [ERROR] e621 processing failed: {e}")
@@ -1230,6 +1285,7 @@ def main(argv=None):
                                             fuzzysearch_processed += 1
                                             fuzzy_fa_found = True
                                             print("    [OK] FA processing complete (via FuzzySearch)")
+                                            _report_source(image_path, 'furaffinity', fa_id, via="FuzzySearch")
                                             break  # Stop after first successful FA match
                                     except Exception as e:
                                         print(f"    [ERROR] FA processing failed: {e}")
@@ -1259,6 +1315,8 @@ def main(argv=None):
                             # Use the potentially renamed path if FA was deleted
                             file_to_process = fuzzy_fa_deleted_path if fuzzy_fa_deleted else image_path
                             print(f"    -> {str(other_match.get('platform', 'other')).title()} match found, moving to other_sourced...")
+                            _report_source(file_to_process, other_match.get('platform'),
+                                           url=other_match.get('url') or '')
                             destination = rename_and_move_to_other_sourced(
                                 file_to_process,
                                 other_sourced_dir,
@@ -1295,15 +1353,19 @@ def main(argv=None):
                                                    preserve_structure=preserve_structure):
                                 fa_processed += 1
                             elif move_not_found:
+                                _report_no_source(image_path)
                                 print("    [i] No exact matches - moving to not_found...")
                                 if move_to_not_found(image_path, not_found_dir, base_search_dir, preserve_structure):
                                     print("    [OK] Moved to not_found")
                                 else:
                                     print("    [ERROR] Failed to move to not_found")
                             else:
+                                _report_no_source(image_path)
                                 print("    [i] No exact matches - leaving file in place")
         else:
             print("    Failed to get results")
+            run_report.count("Search failed")
+            run_report.item("Search failed", file=image_path.name)
 
         print()
 
@@ -1331,14 +1393,16 @@ def main(argv=None):
     if save_json:
         print(f"JSON responses saved to: {responses_dir}")
     print("=" * 80)
+    run_report.value("Exact matches found", exact_matches_count)
 
     # Auto-clear caches. Reverse-search responses are kept 5 days. Cached e621 post JSON is
     # only reused for 15 minutes (fff.clients.e621), so a day is plenty; without this it
     # piled up forever. FA debug pages (failed FA fetches) are kept two weeks.
-    if save_json:
-        cleanup_old_responses(responses_dir)
-    cleanup_old_responses(e621_config.get('responses_directory'), max_age_days=1)
-    cleanup_old_responses(str(paths.for_env(FA_DEBUG_DIR)), max_age_days=14, pattern='fa_debug_*.html')
+    with run_report.step("Clean up old responses"):
+        if save_json:
+            cleanup_old_responses(responses_dir)
+        cleanup_old_responses(e621_config.get('responses_directory'), max_age_days=1)
+        cleanup_old_responses(str(paths.for_env(FA_DEBUG_DIR)), max_age_days=14, pattern='fa_debug_*.html')
 
 
 if __name__ == "__main__":

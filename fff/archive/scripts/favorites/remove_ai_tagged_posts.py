@@ -28,6 +28,7 @@ from fff.archive import paths as archive_paths
 from fff.archive.config import load_config
 from fff.archive.db import connect_to_mysql, create_tables_if_not_exists, record_ai_flagged_artists
 from fff.archive.fa_unfavorite import unfavorite_fa_sources
+from fff.common import run_report
 from fff.archive.post_files import move_post_files
 from fff.archive.logging_setup import setup_logging
 
@@ -200,6 +201,8 @@ def process_posts(conn, e621_config, posts, dry_run=False):
                 conn.commit()
                 logging.info("Deleted post %s from database", post_id)
                 deleted_count += 1
+                run_report.item("Removed as AI", post_id=post_id, artist=artist_names,
+                                reason=f"AI tag: {matched_tags}")
             except Exception as e:
                 conn.rollback()
                 logging.error("Failed to delete post %s from database: %s", post_id, e)

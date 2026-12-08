@@ -81,6 +81,21 @@ fff --env test daily
 
 `fff daily` runs each stage as its own `fff` process, passing through `--env` and `--config`. It continues after a failed stage unless `--stop-on-error` is set, exits non-zero if any stage failed, and writes a stage summary to `logs/daily/`.
 
+### Daily report
+
+When the run ends, `fff daily` also writes a report of everything the stages did to `logs/daily/<date>.html`:
+
+- each stage's result, time and summary;
+- every error and warning (repeats shown once, with a count);
+- the numbers each stage reports, such as files moved per tag rule, favorites synced and sources found;
+- how many files went to, or were deleted from, each folder;
+- every file moved, copied, renamed or deleted (from and to), including the ones that failed and why;
+- downloads, favorites added and other items.
+
+Open reports from the FFF Manager: **Overview → Daily reports**, or **Tools → Daily reports**. You can also run `fff gui daily-reports`. Reports older than `daily_report.keep_days` (default 30) are deleted.
+
+`daily_report.sections` in `config.yaml` turns each part of the report on or off. To get the report by email, set `daily_report.email.enabled: true` and fill in the SMTP settings. The email has its own `sections`, and `when: problems` sends it only when a stage failed or something logged an error. Put the SMTP password in `secrets.yaml` as `daily_report.email.password`. To check the settings, run `fff daily --email-test`, which emails the newest report.
+
 Use each command's `--help` to see its options. For example:
 
 - `fff e621 sync --skip-favorites`

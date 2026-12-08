@@ -30,7 +30,7 @@ from PIL import Image, ImageTk, ImageSequence
 import hashlib
 
 # Import project-owned sorter handlers directly.
-from fff.common import schema
+from fff.common import protected, schema
 from fff.gui import theme
 from fff.sorter.handlers import DatabaseManager
 from fff.sorter.handlers.utils import Config
@@ -3483,22 +3483,48 @@ class DuplicateManagerGUI:
 
         self.log_message(f"Auto-selection complete for group {self.current_group_index + 1}")
 
-    def auto_handle_current_group(self, group, sorted_files: List[Dict], render_next_group: bool = True):
+    @staticmethod
+    def _protected_files(files: List[Dict]) -> List[Dict]:
+        """The files that sit inside a protected directory (config.yaml protected_directories)."""
+        return [f for f in files if f.get('file_path') and protected.is_protected(f['file_path'])]
+
+    def auto_handle_current_group(self, group, sorted_files: List[Dict], render_next_group: bool = True,
+                                  interactive: bool = True) -> str:
         """Automatically handle the current duplicate group using priority logic.
 
         This method:
-        1. Checks for archive_premium files FIRST - they trump everything
-        2. If no premium file, identifies the best file to keep (highest priority + largest)
-        3. Uses that file's attributes (content, filename, location, date)
-        4. Processes the group automatically without user interaction
+        1. Skips the group if any of its files is in a protected directory: nothing there
+           may be moved, so the group is left in the list for manual review
+        2. Checks for archive_premium files FIRST - they trump everything
+        3. If no premium file, identifies the best file to keep (highest priority + largest)
+        4. Uses that file's attributes (content, filename, location, date)
+        5. Processes the group automatically without user interaction
 
         Args:
             group: The DuplicateGroup object
             sorted_files: All files in the group sorted by priority
+            interactive: Show a dialog when the group is skipped (False in Auto Handle All)
+
+        Returns:
+            'handled' (the group was processed and removed from the list),
+            'skipped' (protected files; the group stays in the list) or
+            'failed' (an error; the group stays in the list)
         """
         if not sorted_files or len(sorted_files) < 2:
             self.log_message("[WARNING] Not enough files to auto-handle")
-            return
+            return 'skipped'
+
+        guarded = self._protected_files(sorted_files)
+        if guarded:
+            names = ', '.join(os.path.basename(f['file_path']) for f in guarded)
+            self.log_message(f"[SKIP] Auto: group has {len(guarded)} file(s) in a protected directory "
+                             f"({names}); left for manual review")
+            if interactive:
+                messagebox.showinfo(
+                    "Protected Files",
+                    "This group has files in a protected directory, so it was not auto-handled:\n\n"
+                    + '\n'.join(f['file_path'] for f in guarded))
+            return 'skipped'
 
         try:
             base_file, filename_file, location_file, date_file = self._get_auto_merge_files(group, sorted_files)
@@ -3651,10 +3677,14 @@ class DuplicateManagerGUI:
                 self.update_navigation_state()
                 self.total_duplicates.set(len(self.duplicate_groups))
 
+            return 'handled'
+
         except Exception as e:
             logger.error(f"Auto-handle failed: {e}", exc_info=True)
             self.log_message(f"[ERROR] Auto-handle failed: {e}")
-            messagebox.showerror("Error", f"Auto-handle failed:\n{e}")
+            if interactive:
+                messagebox.showerror("Error", f"Auto-handle failed:\n{e}")
+            return 'failed'
 
     def auto_handle_all_groups(self):
         """Automatically handle all duplicate groups in sequence.
@@ -3675,7 +3705,8 @@ class DuplicateManagerGUI:
                f"This will:\n"
                f"* Keep the best file from each group (highest priority + largest)\n"
                f"* Move all duplicates to the duplicates folder\n"
-               f"* Update the database\n\n"
+               f"* Update the database\n"
+               f"* Skip groups with files in a protected directory\n\n"
                f"This operation can be time-consuming for many groups.\n"
                f"Continue?")
 
@@ -3697,6 +3728,8 @@ class DuplicateManagerGUI:
         self.root.update_idletasks()
 
         processed_count = 0
+        success_count = 0
+        skipped_count = 0
         failed_count = 0
 
         # Disable buttons during processing
@@ -3704,11 +3737,12 @@ class DuplicateManagerGUI:
         self.auto_handle_all_button.config(state='disabled')
 
         try:
-            # Process groups from the beginning
-            self.current_group_index = 0
-
-            while self.duplicate_groups:
-                group = self.duplicate_groups[0]  # Always process first group
+            # A handled group removes itself from the list; a skipped (protected files) or
+            # failed one stays there for manual review, so step past it.
+            index = 0
+            while index < len(self.duplicate_groups):
+                self.current_group_index = index
+                group = self.duplicate_groups[index]
                 sorted_files = group.get_priority_sorted_files()
 
                 # Update progress
@@ -3717,35 +3751,50 @@ class DuplicateManagerGUI:
                 self.root.update()
 
                 try:
-                    # Auto-handle this group (it will remove itself from the list)
-                    self.auto_handle_current_group(group, sorted_files, render_next_group=False)
-                    self.log_message(f"  [OK] Group {processed_count}/{total_groups} complete")
+                    result = self.auto_handle_current_group(group, sorted_files, render_next_group=False,
+                                                            interactive=False)
                 except Exception as e:
                     logger.error(f"Failed to auto-handle group {processed_count}: {e}")
-                    self.log_message(f"  [ERROR] Group {processed_count} failed: {e}")
+                    result = 'failed'
+
+                if result == 'handled':
+                    success_count += 1
+                    self.log_message(f"  [OK] Group {processed_count}/{total_groups} complete")
+                elif result == 'skipped':
+                    skipped_count += 1
+                    self.log_message(f"  [SKIP] Group {processed_count}/{total_groups} skipped")
+                    index += 1
+                else:
                     failed_count += 1
-                    # Remove the failed group to continue
-                    self.duplicate_groups.pop(0)
+                    self.log_message(f"  [ERROR] Group {processed_count}/{total_groups} failed")
+                    index += 1
 
             # All done
-            success_count = processed_count - failed_count
-            self.log_message(f"[DONE] Auto-handle complete: {success_count} succeeded, {failed_count} failed")
+            self.log_message(f"[DONE] Auto-handle complete: {success_count} succeeded, "
+                             f"{skipped_count} skipped (protected), {failed_count} failed")
             self.status_text.set(f"Auto-handle complete: {success_count}/{total_groups} successful")
+            self.total_duplicates.set(len(self.duplicate_groups))
 
             messagebox.showinfo("Auto Handle Complete",
                               f"Processed {total_groups} groups:\n"
                               f"[OK] Successful: {success_count}\n"
-                              f"[ERROR] Failed: {failed_count}")
+                              f"[SKIP] Protected, left for review: {skipped_count}\n"
+                              f"[ERROR] Failed, left for review: {failed_count}")
 
-            # Keep preview pane lightweight after batch mode.
-            for widget in self.scrollable_frame.winfo_children():
-                widget.destroy()
-            ttk.Label(
-                self.scrollable_frame,
-                text="Auto-handle complete. Scan again or load a saved session to continue.",
-                font=theme.font(10),
-                foreground=theme.PALETTE['muted']
-            ).pack(pady=40)
+            if self.duplicate_groups:
+                # Show the groups that were left for manual review.
+                self.current_group_index = 0
+                self.display_current_group()
+            else:
+                # Keep preview pane lightweight after batch mode.
+                for widget in self.scrollable_frame.winfo_children():
+                    widget.destroy()
+                ttk.Label(
+                    self.scrollable_frame,
+                    text="Auto-handle complete. Scan again or load a saved session to continue.",
+                    font=theme.font(10),
+                    foreground=theme.PALETTE['muted']
+                ).pack(pady=40)
 
         except Exception as e:
             logger.error(f"Auto-handle all failed: {e}", exc_info=True)

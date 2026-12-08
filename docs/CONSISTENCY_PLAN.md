@@ -222,9 +222,9 @@ response shapes.
 **Problem.** The tag sorter only moves files into rule folders. A file whose post later loses the
 matching tag, gains an excluded tag, or whose rule is edited stays where it was first put.
 
-1. **Fix the tag-rule error (S).** `_drop_files_named_after_favorite_artists` returns nothing
-   where a count is expected, so 15 rules raise an error on every run, after their files have
-   moved. `return len(claimed)` fixes it.
+1. **Fix the tag-rule error (S). Done.** `_drop_files_named_after_favorite_artists` returned
+   nothing where a count is expected, so rules with `exclude_favorite_artists` raised an error
+   on every run, after their files had moved. It now returns `len(claimed)`.
 2. **Log the rule that matched (S).** The move reason lists the rule's tags, not the tags the
    post matched, which makes a correct move read as a wrong one.
 3. **Report only (M).** A dry-run command that lists every file sitting in a rule folder its

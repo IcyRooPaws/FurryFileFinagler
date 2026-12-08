@@ -33,6 +33,7 @@ from argparse import Namespace
 # fff: the stdout/stderr UTF-8 reconfigure moved into main() (no import-time side effects)
 from datetime import datetime
 
+from fff.common import run_report
 from fff.sorter.config import Config, DEFAULT_CONFIG_FILE
 from fff.sorter.logging_setup import setup_logging
 from fff.sorter.cli.commands import (
@@ -129,6 +130,9 @@ def step_deleted_posts(config, logger, dry_run: bool) -> int:
             print(f"   [INFO] {skipped} files skipped (favorite/protected)")
         if errors:
             print(f"   [WARNING] {errors} errors occurred")
+        run_report.count("Files moved", moved)
+        run_report.count("Files already missing from disk", missing)
+        run_report.count("Files skipped (favorite/protected)", skipped)
 
         logger.info(f"Deleted-post step: moved={moved} missing={missing} skipped={skipped} errors={errors}")
         return moved
@@ -139,6 +143,26 @@ def step_deleted_posts(config, logger, dry_run: bool) -> int:
         logger.error(f"Error in deleted-post step: {e}")
         print(f"   [ERROR] {e}")
         return 0
+
+
+def _tag_rule_label(i: int, rule) -> str:
+    """'Rule 3: tag_a, tag_b → Folder' — names a tag-sort rule in the daily report."""
+    try:
+        def _as_list(v):
+            if not v:
+                return []
+            return [v] if isinstance(v, (str, int)) else list(v)
+
+        terms = [str(t) for t in _as_list(rule.get('tags'))]
+        if not terms:
+            terms = [str(t) for t in _as_list(rule.get('needed_tags')) + _as_list(rule.get('can_have_tags'))]
+        terms += [f"pool {p}" for p in _as_list(rule.get('pool_ids'))]
+        what = ', '.join(terms[:5]) + (f" +{len(terms) - 5} more" if len(terms) > 5 else '')
+        target = rule.get('folder_name') or os.path.basename(str(rule.get('target_directory') or '').rstrip('\\/'))
+        label = f"Rule {i}: {what or '(no tags)'}"
+        return f"{label} → {target}" if target else label
+    except Exception:
+        return f"Rule {i}"
 
 
 def step_tag_sort(config, logger, dry_run: bool) -> int:
@@ -197,6 +221,7 @@ def step_tag_sort(config, logger, dry_run: bool) -> int:
             pool_ids = rule.get('pool_ids') or None
             if not tags and not needed_tags and not can_have_tags and not pool_ids:
                 logger.warning(f"Tag rule {i} has no tags or pool IDs — skipping")
+                run_report.item("Skipped tag rules", rule=_tag_rule_label(i, rule), reason="no tags or pool IDs")
                 continue
 
             target_dir = rule.get('target_directory')
@@ -207,6 +232,7 @@ def step_tag_sort(config, logger, dry_run: bool) -> int:
 
             if not target_dir and not use_split_mode:
                 logger.warning(f"Tag rule {i} missing destination — skipping")
+                run_report.item("Skipped tag rules", rule=_tag_rule_label(i, rule), reason="no destination configured")
                 continue
 
             exclude_tags = rule.get('exclude_tags') or []
@@ -215,36 +241,43 @@ def step_tag_sort(config, logger, dry_run: bool) -> int:
 
             higher_priority_dirs = [d for r in tag_rules[:i - 1] for d in _rule_destinations(r)]
 
-            try:
-                result = tag_sorter.sort_by_tags(
-                    tags=tags if tags and not needed_tags and not can_have_tags else None,
-                    needed_tags=needed_tags,
-                    can_have_tags=can_have_tags,
-                    pool_ids=pool_ids,
-                    destination_dir=target_dir if not use_split_mode else None,
-                    base_directories=effective_base_dirs if use_split_mode else {},
-                    folder_name=folder_name if use_split_mode else None,
-                    match_all=rule.get('match_all', False),
-                    exclude_favorite_artists=rule.get('exclude_favorite_artists', False),
-                    exclude_tags=exclude_tags,
-                    exclude_higher_priority_dirs=higher_priority_dirs,
-                    only_fav_directory=rule.get('only_fav_directory', False),
-                    sub_rules=rule.get('sub_rules') or [],
-                    dry_run=dry_run,
-                    append_media_type_label=rule.get('append_media_type_label', False),
-                    set_post_date=rule.get('match_post_date', False),
-                )
-                moved = result.get('moved', 0)
-                dated = result.get('dates_set', 0)
-                total_moved += moved
-                if moved:
-                    print(f"   Rule {i}: moved {moved} file(s)" + (f", dated {dated}" if rule.get('match_post_date', False) else ""))
-                logger.info(f"Tag rule {i}: moved {moved}" + (f", dated {dated}" if rule.get('match_post_date', False) else ""))
-            except Exception as e:
-                logger.error(f"Error in tag rule {i}: {e}")
+            with run_report.step(_tag_rule_label(i, rule)):
+                try:
+                    result = tag_sorter.sort_by_tags(
+                        tags=tags if tags and not needed_tags and not can_have_tags else None,
+                        needed_tags=needed_tags,
+                        can_have_tags=can_have_tags,
+                        pool_ids=pool_ids,
+                        destination_dir=target_dir if not use_split_mode else None,
+                        base_directories=effective_base_dirs if use_split_mode else {},
+                        folder_name=folder_name if use_split_mode else None,
+                        match_all=rule.get('match_all', False),
+                        exclude_favorite_artists=rule.get('exclude_favorite_artists', False),
+                        exclude_tags=exclude_tags,
+                        exclude_higher_priority_dirs=higher_priority_dirs,
+                        only_fav_directory=rule.get('only_fav_directory', False),
+                        sub_rules=rule.get('sub_rules') or [],
+                        dry_run=dry_run,
+                        append_media_type_label=rule.get('append_media_type_label', False),
+                        set_post_date=rule.get('match_post_date', False),
+                    )
+                    moved = result.get('moved', 0)
+                    dated = result.get('dates_set', 0)
+                    total_moved += moved
+                    if moved:
+                        print(f"   Rule {i}: moved {moved} file(s)" + (f", dated {dated}" if rule.get('match_post_date', False) else ""))
+                    logger.info(f"Tag rule {i}: moved {moved}" + (f", dated {dated}" if rule.get('match_post_date', False) else ""))
+                    run_report.count("Posts matched in e621 database", result.get('db_matches', 0))
+                    run_report.count("Files found on disk", result.get('files_found', 0))
+                    run_report.count("Files moved", moved)
+                    run_report.count("Post dates set", dated)
+                    run_report.count("Missing files (in database, not on disk)", result.get('missing', 0))
+                except Exception as e:
+                    logger.error(f"Error in tag rule {i}: {e}")
 
         if total_moved:
             print(f"   [OK] Tag sorting total: {total_moved} file(s) moved")
+        run_report.count("Files moved (all rules)", total_moved)
         return total_moved
 
     except Exception as e:
@@ -341,6 +374,8 @@ def step_tag_sorted_cleanup(config, logger, dry_run: bool) -> int:
         deleted, skipped = cleanup_tag_sorted_directories(config, dry_run=dry_run)
         action = 'found' if dry_run else 'removed'
         print(f"   [OK] Tag Sorted cleanup: {deleted} empty folder(s) {action}")
+        run_report.count("Empty folders found (dry run)" if dry_run else "Empty folders removed", deleted)
+        run_report.count("Folders skipped (could not remove)", skipped)
         if skipped:
             print(f"   [WARNING] Tag Sorted cleanup skipped {skipped} folder(s)")
         return 0
@@ -427,7 +462,8 @@ def main(argv=None) -> int:
     # -----------------------------------------------------------------
     _step(0, TOTAL_STEPS, "Move files for deleted e621 posts")
     t = time.time()
-    step_deleted_posts(config, logger, args.dry_run)
+    with run_report.step("Deleted posts"):
+        step_deleted_posts(config, logger, args.dry_run)
     timings['deleted'] = time.time() - t
 
     if shutdown_requested:
@@ -439,7 +475,8 @@ def main(argv=None) -> int:
     # -----------------------------------------------------------------
     _step(1, TOTAL_STEPS, "Tag-based sorting")
     t = time.time()
-    tag_moved = step_tag_sort(config, logger, args.dry_run)
+    with run_report.step("Tag sorting"):
+        tag_moved = step_tag_sort(config, logger, args.dry_run)
     timings['tag_sort'] = time.time() - t
 
     if shutdown_requested:
@@ -451,7 +488,8 @@ def main(argv=None) -> int:
     # -----------------------------------------------------------------
     _step(2, TOTAL_STEPS, "Main file sorting")
     t = time.time()
-    step_sort(config, logger, args.dry_run, args.skip_hash, getattr(args, 'verbose_hash', False))
+    with run_report.step("Main sort"):
+        step_sort(config, logger, args.dry_run, args.skip_hash, getattr(args, 'verbose_hash', False))
     timings['sort'] = time.time() - t
 
     if shutdown_requested:
@@ -464,7 +502,8 @@ def main(argv=None) -> int:
     _step(3, TOTAL_STEPS, "Artist processing")
     t = time.time()
     if not args.skip_artist:
-        step_artist_sort(config, logger, dry_run=args.dry_run, debug=True)
+        with run_report.step("Artist sorting"):
+            step_artist_sort(config, logger, dry_run=args.dry_run, debug=True)
     else:
         print("   [SKIP] --skip-artist flag set")
     timings['artist'] = time.time() - t
@@ -479,7 +518,8 @@ def main(argv=None) -> int:
     _step(4, TOTAL_STEPS, "Archive old files")
     t = time.time()
     if not args.skip_archive:
-        step_archive(config, logger, args.dry_run)
+        with run_report.step("Archive"):
+            step_archive(config, logger, args.dry_run)
     else:
         print("   [SKIP] --skip-archive flag set")
     timings['archive'] = time.time() - t
@@ -494,7 +534,8 @@ def main(argv=None) -> int:
     _step(5, TOTAL_STEPS, "Database verification & cleanup")
     t = time.time()
     if not args.skip_maintenance:
-        step_maintenance(config, logger)
+        with run_report.step("Database maintenance"):
+            step_maintenance(config, logger)
     else:
         print("   [SKIP] --skip-maintenance flag set")
     timings['maintenance'] = time.time() - t
@@ -504,7 +545,8 @@ def main(argv=None) -> int:
     # -----------------------------------------------------------------
     _step(6, TOTAL_STEPS, "Remove empty Tag Sorted folders")
     t = time.time()
-    step_tag_sorted_cleanup(config, logger, args.dry_run)
+    with run_report.step("Empty Tag Sorted folders"):
+        step_tag_sorted_cleanup(config, logger, args.dry_run)
     timings['tag_sorted_cleanup'] = time.time() - t
 
     # -----------------------------------------------------------------

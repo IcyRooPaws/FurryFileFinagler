@@ -88,6 +88,7 @@ class Action:
     browser_url: str | None = None
     form: Form | None = None
     confirm: str | None = None   # extra warning in the confirmation dialog
+    tool: str | None = None      # opens this tool (a TOOLS key) instead of running a command
 
 
 def _same_path(a: str, b: str) -> bool:
@@ -165,6 +166,8 @@ PAGES = (
         Action("Preview daily workflow", "Show the stages without running them.", ("daily", "--dry-run")),
         Action("Run daily workflow", "Search, sync, and sort using the current configuration.",
                ("daily",), changes_data=True),
+        Action("Daily reports", "What each daily run did: files moved, renamed and deleted, errors, and more.",
+               ("gui", "daily-reports"), tool="daily-reports"),
     )),
     Page("e621 Archive", "Favorites, post records, file links, and archive maintenance.", (
         Action("Sync favorites", "Refresh e621 favorites, downloads, and post metadata.",
@@ -266,6 +269,8 @@ TOOLS = (
     Tool("artist-review", "Artist review", "Review archive posts by the artists in review_artists.yaml.",
          "fff.gui.artists_review_ui", ("gui", "artist-review"),
          warning="Delete unfavorites the post on e621 and sends its file to the Recycle Bin."),
+    Tool("daily-reports", "Daily reports", "What each daily run did, newest first. Opens the full report "
+         "in your browser.", "fff.gui.daily_reports_ui", ("gui", "daily-reports")),
     Tool("generic-tags", "Generic tags", "Mark archive tags as generic or not, and copy a query that leaves "
          "the generic ones out.", "fff.gui.generic_tags_ui", ("gui", "generic-tags")),
 )
@@ -541,6 +546,11 @@ class ManagerApp:
             if action.changes_data:
                 ttk.Label(card, text="Changes files or databases", style="CardWarning.TLabel").grid(
                     row=2, column=0, sticky="w", pady=(4, 0))
+            if action.tool:
+                ttk.Button(card, text="Open", style="Primary.TButton",
+                           command=lambda key=action.tool: self.show(("tool", key))).grid(
+                    row=0, column=1, rowspan=3, sticky="e", padx=(12, 0))
+                continue
             button = ttk.Button(card, text="Open" if action.browser_url else "Run",
                                 style="Primary.TButton" if not action.changes_data else "TButton",
                                 command=lambda a=action: self.run_action(a))

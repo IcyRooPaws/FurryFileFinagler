@@ -26,7 +26,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from fff.common import config as fff_config
-from fff.common import db, paths
+from fff.common import db, paths, run_report
 
 logger = logging.getLogger(__name__)
 
@@ -223,13 +223,15 @@ def create(modules=MODULES, root: Path | None = None, progress=print) -> Path:
         cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
         cur.close()
         for module in modules:
-            live = fff_config.database_name(cfg, module)
-            prod = renames[live]
-            path = partial / f"{prod}.sql.gz"
-            progress(f"{module}: {live} -> {path.name}")
-            counts = _dump_database(conn, live, prod, renames, path)
-            manifest["databases"][module] = {"name": prod, "file": path.name, "sha256": _sha256(path),
-                                             "bytes": path.stat().st_size, "rows": counts}
+            with run_report.step(f"Back up {module}"):
+                live = fff_config.database_name(cfg, module)
+                prod = renames[live]
+                path = partial / f"{prod}.sql.gz"
+                progress(f"{module}: {live} -> {path.name}")
+                counts = _dump_database(conn, live, prod, renames, path)
+                manifest["databases"][module] = {"name": prod, "file": path.name, "sha256": _sha256(path),
+                                                 "bytes": path.stat().st_size, "rows": counts}
+                _report_database(manifest["databases"][module])
         conn.rollback()
     except BaseException:
         conn.close()
@@ -239,7 +241,40 @@ def create(modules=MODULES, root: Path | None = None, progress=print) -> Path:
     manifest["seconds"] = round(time.monotonic() - started, 1)
     (partial / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     partial.rename(final)
+    _report_backup(final, manifest)
     return final
+
+
+def _size_text(size: int) -> str:
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:,} {unit}" if unit == "bytes" else f"{size:,.1f} {unit}"
+        size /= 1024
+
+
+def _report_database(info: dict) -> None:
+    """What one database's dump wrote, for the ``fff daily`` report (inside its step)."""
+    try:
+        run_report.value("Database", info["name"])
+        run_report.value("File", info["file"])
+        run_report.value("Size", _size_text(info["bytes"]))
+        run_report.count("Tables backed up", len(info["rows"]))
+        run_report.count("Rows backed up", sum(info["rows"].values()))
+    except Exception:  # the report must never fail the backup
+        pass
+
+
+def _report_backup(final: Path, manifest: dict) -> None:
+    """The finished backup's totals (from its manifest), for the ``fff daily`` report."""
+    try:
+        databases = manifest["databases"].values()
+        run_report.value("Backup folder", str(final))
+        run_report.value("Total size", _size_text(sum(d["bytes"] for d in databases)))
+        run_report.value("Tables", sum(len(d["rows"]) for d in databases))
+        run_report.value("Rows", sum(sum(d["rows"].values()) for d in databases))
+        run_report.value("Took (seconds)", manifest.get("seconds"))
+    except Exception:  # the report must never fail the backup
+        pass
 
 
 def backups(root: Path | None = None) -> list[Path]:
@@ -257,15 +292,22 @@ def prune(keep: int | None = None, root: Path | None = None) -> list[Path]:
     root = Path(root or backup_root())
     removed = []
     complete = backups(root)
-    for path in complete[:-keep] if keep > 0 else []:
-        shutil.rmtree(path)
-        removed.append(path)
-    if root.is_dir():
-        newest = complete[-1].name if complete else ""
-        for path in root.glob("*.partial"):
-            if path.name < newest:  # an older run that never finished
-                shutil.rmtree(path, ignore_errors=True)
-                removed.append(path)
+    with run_report.step("Remove old backups"):
+        for path in complete[:-keep] if keep > 0 else []:
+            shutil.rmtree(path)
+            removed.append(path)
+            run_report.count("Old backups removed")
+            run_report.item("Old backup removed", backup=path.name, path=str(path))
+        if root.is_dir():
+            newest = complete[-1].name if complete else ""
+            for path in root.glob("*.partial"):
+                if path.name < newest:  # an older run that never finished
+                    shutil.rmtree(path, ignore_errors=True)
+                    removed.append(path)
+                    run_report.count("Old backups removed")
+                    run_report.item("Old backup removed", backup=path.name, path=str(path),
+                                    note="unfinished backup")
+        run_report.value("Backups kept", min(len(complete), keep) if keep > 0 else len(complete))
     return removed
 
 

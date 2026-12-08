@@ -38,6 +38,15 @@ def test_manager_tools_are_unique_and_embeddable():
         assert importlib.util.find_spec(tool.module) is not None, tool.module
 
 
+def test_cards_that_open_a_tool_name_a_real_tool():
+    tools = {tool.key: tool for tool in TOOLS}
+    openers = [action for page in PAGES for action in page.actions if action.tool]
+    assert any(action.tool == "daily-reports" for action in PAGES[0].actions)
+    for action in openers:
+        assert action.tool in tools and action.command == tools[action.tool].command
+        assert not action.changes_data
+
+
 def test_manager_warns_before_tools_that_delete():
     tools = {tool.key: tool for tool in TOOLS}
 

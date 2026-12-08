@@ -3,6 +3,7 @@ Main file sorting logic that orchestrates the file processing workflow.
 """
 import time
 import logging
+from fff.common import run_report
 from .utils import (is_video, is_image, is_gif, is_explicit_or_adult, is_sfw_or_general)
 
 logger = logging.getLogger(__name__)
@@ -123,6 +124,13 @@ class FileSorter:
         elapsed_time = time.time() - start_time
         
         print(f"\n[OK] Sorting complete: {total_files_moved} files moved, {total_duplicates_moved} duplicates ({elapsed_time:.1f}s)")
+
+        run_report.count("Files moved", total_files_moved)
+        run_report.count("Duplicates moved", total_duplicates_moved)
+        run_report.count("Files moved from adult/mature folders", nsfw_moved)
+        run_report.count("Favorite files moved", fav_moved)
+        run_report.count("FurAffinity files moved", fa_moved)
+        run_report.count("Files moved to manual sort", manual_moved)
 
         # Log final results
         logger.info(f"Processing complete - Files moved: {total_files_moved}, Duplicates: {total_duplicates_moved}, Time: {elapsed_time:.2f}s")

@@ -36,7 +36,7 @@ from fff.archive.config import normalize_file_path
 from fff.archive.db import (_get_file_ext, _get_file_md5, _get_file_url, _has_tag_list, get_tag_type,
                             insert_or_update_posts_bulk, resolve_existing_file_path)
 from fff.clients.e621 import api_get
-from fff.common import fileops, protected
+from fff.common import fileops, protected, run_report
 from fff.common.naming import windows_safe_filename
 
 RATINGS = {"s": "safe", "q": "questionable", "e": "explicit"}
@@ -163,6 +163,9 @@ def _log_restored(post_ids) -> None:
     if post_ids:
         logging.info("No longer deleted on e621 (deleted flag, date and reason cleared): %s",
                      ", ".join(str(post_id) for post_id in sorted(post_ids)))
+        run_report.count("Restored on e621", len(post_ids))
+        for post_id in sorted(post_ids):
+            run_report.item("Restored on e621", post_id=post_id)
 
 
 def clear_restored_posts(conn, posts_data) -> list:
@@ -588,9 +591,14 @@ def _replace_one(conn, post, holding, temp_dir, headers) -> str:
         moved, placed = None, False
         try:
             _discard(staged)     # left behind by a run that was killed
-            _download(url, temp, headers)
+            try:
+                _download(url, temp, headers)
+            except Exception as e:
+                run_report.item("Download failed", post_id=post_id, url=url, reason=str(e))
+                raise
             if _md5_of(temp) != api_md5:
                 logging.error("Post %s: the downloaded file does not match e621's md5; keeping the local one", post_id)
+                run_report.item("Download failed", post_id=post_id, url=url, reason="does not match e621's md5")
                 return "failed"
             size = os.path.getsize(temp)
             # The slow copy across drives happens while the old file is still in place.
@@ -627,6 +635,7 @@ def _replace_one(conn, post, holding, temp_dir, headers) -> str:
             (normalize_file_path(target), new_name, api_md5, url, post_id))
         _forget_perceptual_hash(cursor, post_id)
         conn.commit()
+        run_report.item("Downloaded", post_id=post_id, path=target, size=size)
         logging.info("Post %s: replaced with e621's current file at %s (%d old cop%s moved to %s)", post_id, target,
                      moved["moved"], "y" if moved["moved"] == 1 else "ies", holding)
         return "replaced"

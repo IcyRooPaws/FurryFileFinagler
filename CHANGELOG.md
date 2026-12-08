@@ -15,6 +15,28 @@ Version numbers follow [Semantic Versioning](https://semver.org/):
 The version lives in `fff/__init__.py` (`fff --version` prints it). `pyproject.toml` reads it
 from there, and a test checks that the newest entry here matches it.
 
+## [1.38.0] - 2026-12-07
+
+### Added
+- A report of everything each `fff daily` run did. When the run ends, it writes
+  `logs/daily/<date>.html` with each stage's result and time, every error and warning, the
+  numbers each stage reports, how many files went to each folder, and every file moved,
+  copied, renamed or deleted (from and to, including failures and why). Each stage records
+  this as it runs (`fff/common/run_report.py`), and only when `fff daily` started it, so
+  commands run by hand are unaffected. The report also lists downloads, favorites and sources found.
+- The FFF Manager's Daily reports tool (Overview, or Tools) lists the reports, newest first,
+  with each run's summary, and opens the full report in the browser. Also `fff gui daily-reports`.
+- `daily_report` in `config.yaml`: `keep_days` (default 30) deletes older reports, and `sections`
+  turns each part of the report on or off. With `daily_report.email.enabled` (off by default),
+  the report is emailed when the run ends: always, or only when something went wrong
+  (`when: problems`), with its own `sections`. The SMTP password goes in `secrets.yaml`.
+  `fff daily --email-test` emails the newest report to check the settings.
+
+### Fixed
+- Tag rules with "Allow Files from Fav Artists" unticked no longer log `unsupported operand
+  type(s) for -: 'int' and 'NoneType'` on every run. Their files were moved, but the rule's
+  moved count was lost from the run's totals.
+
 ## [1.37.1] - 2026-12-02
 
 ### Fixed
@@ -27,6 +49,12 @@ from there, and a test checks that the newest entry here matches it.
   again: ticked, the files stay in the tag folder; unticked, they go to the artist's folder.
 - `fff sort tag-sort` and `fff sort pool-sort` no longer crash. They read a setting that was
   never added to the config. `--exclude-favorite-artists` works as it did before 1.35.0.
+- The Duplicate Manager's Auto Handle and Auto Handle All skip any group with a file in a
+  protected directory, and leave it in the list for you to review. Before, they tried to move
+  the protected file anyway. The move was blocked partway through, after the group's other
+  files were already in the duplicates folder. Auto Handle All also kept retrying a group it
+  couldn't finish and never got past it. Its summary now counts the skipped groups, and the
+  groups left over are shown when it ends.
 
 ## [1.37.0] - 2026-11-30
 

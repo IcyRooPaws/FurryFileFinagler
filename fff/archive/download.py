@@ -10,6 +10,7 @@ from urllib3.exceptions import ProtocolError
 from fff.archive.db import strip_flag_tokens
 from fff.clients.e621 import api_get  # noqa: F401  (re-exported: fff.archive modules import it from here)
 from fff.archive.config import normalize_file_path
+from fff.common import run_report
 from fff.common.fileops import md5_of_file
 from fff.common.naming import windows_safe_filename
 
@@ -80,6 +81,26 @@ def find_file_with_post_id(post_id, search_dirs):
 _md5_of_file = md5_of_file
 
 
+def _file_size(path):
+    """Size of a file for the daily report, or None if it can't be read (never raises)."""
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
+def report_download(post_id, path) -> None:
+    """Record a downloaded file in the ``fff daily`` report (downloads write files directly,
+    so they are not among the file operations it records on its own)."""
+    run_report.item("Downloaded", post_id=post_id, path=str(path), size=_file_size(path))
+    run_report.count("Files downloaded")
+
+
+def report_download_failed(post_id, url, reason) -> None:
+    run_report.item("Download failed", post_id=post_id, url=url, reason=str(reason))
+    run_report.count("Downloads failed")
+
+
 def generate_media_hash(file_path, mysql_config=None):
     """Generate media hash for a file if media_hasher is available.
 
@@ -148,6 +169,7 @@ def download_missing_files(conn, download_config, e621_config, mysql_config=None
             return
 
         logging.info(f"Found {len(missing_posts)} posts with missing files to download")
+        run_report.value("Posts with missing files", len(missing_posts))
 
         downloaded_count = 0
         failed_count = 0
@@ -259,6 +281,7 @@ def download_missing_files(conn, download_config, e621_config, mysql_config=None
                 max_retries = 3
                 retry_count = 0
                 response = None
+                last_error = None  # for the daily report
 
                 while retry_count < max_retries:
                     try:
@@ -271,6 +294,7 @@ def download_missing_files(conn, download_config, e621_config, mysql_config=None
                                 time.sleep(2 + retry_count)  # Wait before retry
                             retry_count += 1
                     except (ConnectionError, ProtocolError) as e:
+                        last_error = e
                         retry_count += 1
                         if retry_count < max_retries:
                             wait_time = 3 + retry_count  # 4s, 5s, 6s
@@ -283,11 +307,14 @@ def download_missing_files(conn, download_config, e621_config, mysql_config=None
                                         post_id, max_retries, e)
                             continue  # Skip this file and move to the next
                     except Exception as e:
+                        last_error = e
                         logging.error("Unexpected error downloading post %s: %s", post_id, e)
                         break  # Skip this file and move to the next
 
                 if response is None or response.status_code != 200:
                     logging.error(f"Failed to download post {post_id} after retries")
+                    report_download_failed(post_id, file_url, last_error if last_error is not None else (
+                        f"HTTP {response.status_code}" if response is not None else "no response"))
                     continue
 
                 # Write the file
@@ -324,9 +351,11 @@ def download_missing_files(conn, download_config, e621_config, mysql_config=None
 
                             conn.commit()
                             downloaded_count += 1
+                            report_download(post_id, target_path)
                             logging.info(f"Successfully downloaded and updated post {post_id}: {file_name}")
                         except Exception as e:
                             logging.error(f"Failed to update database for post {post_id}: {e}")
+                            report_download_failed(post_id, file_url, f"database update failed: {e}")
                             # Remove the downloaded file if database update fails
                             try:
                                 os.remove(target_path)
@@ -337,6 +366,7 @@ def download_missing_files(conn, download_config, e621_config, mysql_config=None
                             update_cursor.close()
                     else:
                         logging.error(f"Downloaded file for post {post_id} is empty or missing")
+                        report_download_failed(post_id, file_url, "downloaded file is empty or missing")
                         try:
                             os.remove(target_path)
                         except Exception:
@@ -344,6 +374,7 @@ def download_missing_files(conn, download_config, e621_config, mysql_config=None
                         failed_count += 1
                 except Exception as e:
                     logging.error(f"Failed to write file for post {post_id}: {e}")
+                    report_download_failed(post_id, file_url, f"could not write the file: {e}")
                     failed_count += 1
 
                 # Small delay to be respectful to the server
@@ -351,9 +382,11 @@ def download_missing_files(conn, download_config, e621_config, mysql_config=None
 
             except Exception as e:
                 logging.error(f"Error downloading post {post_id}: {e}")
+                report_download_failed(post_id, file_url, e)
                 failed_count += 1
 
         logging.info(f"Missing files download complete: {downloaded_count} downloaded, {skipped_count} skipped (already exist), {failed_count} failed")
+        run_report.count("Skipped (already on disk)", skipped_count)
 
     except Exception as e:
         logging.error(f"Error in download_missing_files: {e}")

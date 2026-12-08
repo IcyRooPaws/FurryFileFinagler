@@ -13,7 +13,7 @@ import logging
 from typing import List, Dict, Set, Optional, Tuple
 from mysql.connector import Error
 
-from fff.common import db
+from fff.common import db, run_report
 from fff.common.fileops import normalize_file_path, normalize_path, unique_destination
 from fff.common.naming import is_image
 from fff.sorter.handlers.utils import compute_md5_hash, hash_file
@@ -210,6 +210,8 @@ class TagSorter:
             del found_files[f]
         if claimed:
             print(f"  [BLOCKED] Skipping {len(claimed)} file(s) named after favorite artists\n")
+        run_report.count("Files left to the artist scan (named after a favorite artist)", len(claimed))
+        return len(claimed)
 
     def _load_favorite_artist_aliases(self) -> List[str]:
         """
@@ -974,6 +976,7 @@ class TagSorter:
             concrete_dest = self._resolve_destination_for_file(filename, destination_dir, base_directories, folder_name, append_media_type_label)
             if not concrete_dest:
                 print(f"  [SKIP] No destination resolved for: {filename}")
+                run_report.count("Files skipped (no destination resolved)")
                 logger.debug(f"Skip move; no destination resolved for {filename}")
                 continue
 
@@ -1050,6 +1053,7 @@ class TagSorter:
 
                             print(f"  [OK] Moved (older): {filename}")
                             print("    Existing file moved to duplicates (newer)")
+                            run_report.count("Duplicates moved to the duplicates folder")
                     else:
                         # Destination is older or same age - move source to duplicates
                         if dry_run:
@@ -1084,6 +1088,7 @@ class TagSorter:
 
                             print(f"  [WARNING] File exists (older): {filename}")
                             print(f"    Moved to duplicates: {os.path.basename(dup_path)}")
+                            run_report.count("Duplicates moved to the duplicates folder")
                 else:
                     # An incoming file (not in the library yet) whose content is already somewhere
                     # in the library is a duplicate: keep the existing copy, don't add a second one.
@@ -1110,6 +1115,7 @@ class TagSorter:
                                 archive_moves.append((src_path, existing['file_path']))
                             print(f"  [DUPLICATE] {filename}: already in the library ({existing['file_path']})")
                             print(f"    Moved to duplicates: {os.path.basename(dup_path)}")
+                            run_report.count("Duplicates moved to the duplicates folder")
                         continue
 
                     # No existing file - simple move
@@ -1239,38 +1245,41 @@ class TagSorter:
 
             dest_label = sub_dest or f"{sub_folder} (split)"
 
-            nested = [s for s in (sr.get('sub_rules') or []) if s.get('enabled', True)]
-            if nested:
-                print(f"{prefix}Sub-rule {sr_idx} ({sub_dir}): {len(sr_files)} file(s), "
-                      f"applying {len(nested)} nested sub-rule(s)...")
-                sub_moved, sub_dated = self._apply_sub_rules(
-                    sr_files, sub_dest, nested, dry_run,
-                    reason_tags=sr_reason, indent=indent + 2,
-                    base_directories=sub_base_dirs, folder_name=sub_folder,
-                    append_media_type_label=append_media_type_label,
-                    post_dates=post_dates
-                )
-                moved += sub_moved
-                dates_set += sub_dated
-                # Move any files not claimed by nested sub-rules
-                if sr_files:
-                    print(f"{prefix}  Remainder → {dest_label}: {len(sr_files)} file(s)")
-                    rem_moved, rem_dated = self.move_files_to_destination(
+            with run_report.step(f"Sub-rule {sr_idx} → {sub_dir}"):
+                nested = [s for s in (sr.get('sub_rules') or []) if s.get('enabled', True)]
+                if nested:
+                    print(f"{prefix}Sub-rule {sr_idx} ({sub_dir}): {len(sr_files)} file(s), "
+                          f"applying {len(nested)} nested sub-rule(s)...")
+                    sub_moved, sub_dated = self._apply_sub_rules(
+                        sr_files, sub_dest, nested, dry_run,
+                        reason_tags=sr_reason, indent=indent + 2,
+                        base_directories=sub_base_dirs, folder_name=sub_folder,
+                        append_media_type_label=append_media_type_label,
+                        post_dates=post_dates
+                    )
+                    moved += sub_moved
+                    dates_set += sub_dated
+                    # Move any files not claimed by nested sub-rules
+                    if sr_files:
+                        print(f"{prefix}  Remainder → {dest_label}: {len(sr_files)} file(s)")
+                        rem_moved, rem_dated = self.move_files_to_destination(
+                            sr_files, sub_dest, sub_base_dirs, sub_folder, dry_run, reason_tags=sr_reason,
+                            append_media_type_label=append_media_type_label,
+                            post_dates=post_dates
+                        )
+                        moved += rem_moved
+                        dates_set += rem_dated
+                        run_report.count("Files moved", rem_moved)
+                else:
+                    print(f"{prefix}Sub-rule {sr_idx} ({sub_dir}): {len(sr_files)} file(s) → {dest_label}")
+                    sr_moved, sr_dated = self.move_files_to_destination(
                         sr_files, sub_dest, sub_base_dirs, sub_folder, dry_run, reason_tags=sr_reason,
                         append_media_type_label=append_media_type_label,
                         post_dates=post_dates
                     )
-                    moved += rem_moved
-                    dates_set += rem_dated
-            else:
-                print(f"{prefix}Sub-rule {sr_idx} ({sub_dir}): {len(sr_files)} file(s) → {dest_label}")
-                sr_moved, sr_dated = self.move_files_to_destination(
-                    sr_files, sub_dest, sub_base_dirs, sub_folder, dry_run, reason_tags=sr_reason,
-                    append_media_type_label=append_media_type_label,
-                    post_dates=post_dates
-                )
-                moved += sr_moved
-                dates_set += sr_dated
+                    moved += sr_moved
+                    dates_set += sr_dated
+                    run_report.count("Files moved", sr_moved)
 
         return moved, dates_set
 

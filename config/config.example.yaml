@@ -29,6 +29,49 @@ backup:
   keep: 7
   max_age_days: 2
   in_daily: true
+daily_report:
+  # When 'fff daily' finishes it writes logs/daily/<date>.html: every file each stage moved,
+  # renamed, copied or deleted, every warning and error, and the numbers each stage reports.
+  # The FFF Manager's Daily reports tool lists them. Reports older than keep_days are
+  # deleted (0 keeps them all).
+  keep_days: 30
+  # What the report file shows (true/false each).
+  sections:
+    stages: true          # each stage's result, time and summary
+    errors: true
+    warnings: true
+    counts: true          # numbers the stages report (files per tag rule, favorites synced, ...)
+    file_summary: true    # how many files went to (or were deleted from) each folder
+    moves: true           # every file moved, from and to
+    copies: true
+    renames: true
+    deletes: true         # deleted files, removed folders, files sent to the Recycle Bin
+    items: true           # downloads, favorites added, sources found, ...
+  email:
+    # Email the report when the run finishes. The SMTP password goes in secrets.yaml as
+    # daily_report.email.password. Check the settings with 'fff daily --email-test'.
+    enabled: false
+    when: always          # always | problems (a stage failed, or something logged an error)
+    to: []                # e.g. [you@example.com]
+    from: ''              # empty: the username
+    smtp_host: ''         # e.g. smtp.gmail.com
+    smtp_port: 587
+    security: starttls    # starttls (port 587) | ssl (port 465) | none
+    username: ''
+    subject: 'FFF daily {date}: {headline}'
+    attach_report: false  # also attach the full report file
+    # What the email shows; same keys as sections above.
+    sections:
+      stages: true
+      errors: true
+      warnings: true
+      counts: true
+      file_summary: true
+      moves: true
+      copies: true
+      renames: true
+      deletes: true
+      items: true
 http:
   # Shared HTTP client (fff/clients/http.py). Retries cover connection errors, timeouts,
   # 429 and 5xx (honouring Retry-After). Other services (fuzzysearch, fluffle, e621_files)

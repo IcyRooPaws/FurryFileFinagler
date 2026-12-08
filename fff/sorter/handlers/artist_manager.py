@@ -7,6 +7,7 @@ import yaml
 import re
 import logging
 import time
+from fff.common import run_report
 from fff.sorter import paths as sorter_paths
 from .utils import (
     ensure_directory_exists, is_configured_file, move_file_with_logging
@@ -787,6 +788,8 @@ class ArtistManager:
         logger.info(
             f"DB-backed artist scan complete - checked: {total_files_checked}, path_corrections: {path_corrections}, cache_updates: {cache_updates}, matches: {matches_found}, moved: {files_moved}, elapsed: {elapsed:.2f}s"
         )
+        run_report.count("Files checked against favorite artists", total_files_checked)
+        run_report.count("Favorite-artist matches found", matches_found)
 
         return files_moved
 

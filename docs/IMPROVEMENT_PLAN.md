@@ -245,12 +245,13 @@ and the logic can be tested.
 
 Depends on: part 4 phase 2 (structured counts in logs).
 
-1. **Machine-readable run summary (S).** `fff daily` also writes `logs/daily/<run>.json` with
-   each stage's status, duration and counts (downloaded, moved, favorited, deleted).
-2. **Manager page (M).** A "Runs" page lists recent runs, shows stage status at a glance, and
-   opens the log for a stage.
-3. **Notifications (S).** Optional `notifications:` in config with a Windows toast, a Discord
-   webhook or ntfy. Sent when a stage fails, or for every run.
+1. **Machine-readable run summary (S). Done in 1.38.0.** `fff daily` writes `logs/daily/<run>.json`
+   and an HTML report: each stage's status and duration, every file operation, warning and
+   error, and the counts each stage reports (`fff/common/run_report.py`, `fff/cli/daily_report.py`).
+2. **Manager page (M). Done in 1.38.0.** The Daily reports tool lists recent runs, shows each
+   run's summary, and opens the full report.
+3. **Notifications (S). Email done in 1.38.0** (`daily_report.email`, every run or only on
+   problems). Still open: a Windows toast, a Discord webhook or ntfy.
 
 ## Part 11. Undo file operations
 

@@ -19,9 +19,18 @@ def test_files_named_after_favorite_artists_are_left_alone(capsys):
         'floparts-explicit-1.jpg': 'P:/IPL/- Need to be Sorted/floparts-explicit-1.jpg',
         'morfin-explicit-2.jpg': 'P:/IPL/- Need to be Sorted/morfin-explicit-2.jpg',
     }
-    _sorter(['orf', 'orf_nite'])._drop_files_named_after_favorite_artists(found)
+    dropped = _sorter(['orf', 'orf_nite'])._drop_files_named_after_favorite_artists(found)
+    assert dropped == 1
     assert sorted(found) == ['floparts-explicit-1.jpg', 'morfin-explicit-2.jpg']
     assert 'Skipping 1 file(s)' in capsys.readouterr().out
+
+
+def test_drop_count_is_zero_when_no_file_is_claimed():
+    # sort_by_tags subtracts this count in its summary; None raised a TypeError on every rule
+    # with exclude_favorite_artists after its files had already moved.
+    found = {'floparts-explicit-1.jpg': 'P:/IPL/- Need to be Sorted/floparts-explicit-1.jpg'}
+    assert _sorter(['orf'])._drop_files_named_after_favorite_artists(found) == 0
+    assert list(found) == ['floparts-explicit-1.jpg']
 
 
 def test_matching_is_the_artist_scans():

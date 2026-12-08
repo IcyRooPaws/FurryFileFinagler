@@ -31,7 +31,7 @@ from fff.clients.furaffinity import (  # noqa: F401  (re-exported for callers of
     download_fa_post,
 )
 from fff.common import config as fff_config
-from fff.common import db
+from fff.common import db, run_report
 from fff.common.logging import logged_command
 from fff.common.naming import generate_fa_filename  # noqa: F401
 from fff.common.timestamps import copy_file_times as _copy_file_times
@@ -66,6 +66,10 @@ def move_to_not_found(image_path: Path, not_found_dir: Path,
                                  reason="fa_not_found", error_label="Error moving file")
 
 
+def _post_url(numeric_id) -> str:
+    return f"https://www.furaffinity.net/view/{numeric_id}/"
+
+
 def fa_blacklisted_directory(config: Dict[str, Any]) -> Path:
     """Where FA posts with blocked tags go: furaffinity.blacklisted_directory, else the
     e621 one (the shared "blacklisted" folder)."""
@@ -87,6 +91,9 @@ def move_if_fa_blocklisted(image_path: Path, post_data: Optional[Dict[str, Any]]
     post_id = post_data.get('post_id')
     print(f"{indent}[WARNING] FA post {post_id} has tags on your FA blocklist: "
           f"{', '.join(blocked)}")
+    run_report.count("Blacklisted (FurAffinity)")
+    run_report.item("Blacklisted", file=Path(image_path).name, site="FurAffinity", url=_post_url(post_id),
+                    tags=", ".join(blocked))
     if cookies is not None and post_id:
         # No-op (True) when it isn't favorited; a failure doesn't stop the move
         print(f"{indent}Removing from FA favorites (if favorited)...", end=" ", flush=True)
@@ -127,6 +134,9 @@ def route_named_fa_file(image_path: Path, config: Dict[str, Any], cookies=None, 
     if post_id is None:
         return False
     print(f"    [i] No reverse search match, but the name identifies FA post {post_id}")
+    run_report.count("Sources found (FurAffinity)")
+    run_report.item("Source found", file=image_path.name, site="FurAffinity", url=_post_url(post_id),
+                    via="file name")
     if cookies:
         try:
             result = process_single_fa_image(image_path, post_id, config, cookies=cookies,
@@ -192,6 +202,7 @@ def check_has_e621_match(image_id: int, connection: mysql.connector.connection.M
         return False
 
 
+@run_report.step("Process FurAffinity matches")
 def process_single_fa_image(image_path: Path, post_id: str, config: Dict[str, Any],
                             download_dir: Path = None, source_found_dir: Path = None,
                             cookies: http.cookiejar.CookieJar = None, image_id: int = None,
@@ -268,6 +279,7 @@ def process_single_fa_image(image_path: Path, post_id: str, config: Dict[str, An
 
     if not post_data:
         print("[ERROR] Failed to fetch post data")
+        run_report.count("Could not fetch FurAffinity post")
         return False
     print("[OK]")
 
@@ -301,9 +313,13 @@ def process_single_fa_image(image_path: Path, post_id: str, config: Dict[str, An
         print("    Adding to FA favorites...", end=" ", flush=True)
         if add_to_fa_favorites(numeric_id, cookies):
             print("[OK] Successfully added to favorites")
+            run_report.count("Favorited on FurAffinity")
+            run_report.item("Favorited on FurAffinity", file=image_path.name, post=numeric_id,
+                            url=_post_url(numeric_id))
             time.sleep(request_delay)
         else:
             print("[ERROR] Failed to add to favorites")
+            run_report.count("Failed to favorite on FurAffinity")
 
     time.sleep(request_delay)
 
@@ -314,6 +330,7 @@ def process_single_fa_image(image_path: Path, post_id: str, config: Dict[str, An
         if has_e621:
             print("    [i] Image has e621 match - skipping FA download")
             print("    [OK] FA favorite complete (no download needed)")
+            run_report.count("Not downloaded from FurAffinity (has e621 match)")
             return True
 
     # Already the FA download (same name and post id) - move it rather than download it again
@@ -324,6 +341,8 @@ def process_single_fa_image(image_path: Path, post_id: str, config: Dict[str, An
     # Check if post was not found or deleted
     if post_data.get('not_found'):
         print("    [WARN] Post deleted/not found")
+        run_report.count("Source deleted (FurAffinity)")
+        run_report.item("Source deleted", file=image_path.name, site="FurAffinity", url=_post_url(numeric_id))
 
         author_name = 'unknown'
         rating = 'Adult'  # Default to Adult for safety
@@ -442,6 +461,9 @@ def process_single_fa_image(image_path: Path, post_id: str, config: Dict[str, An
     # Check if post has an error (like no download link found)
     if post_data.get('error'):
         print(f"    [ERROR] FA post data: {post_data.get('error')}")
+        run_report.count("Download failed (FurAffinity)")
+        run_report.item("Download failed", file=image_path.name, site="FurAffinity", url=_post_url(numeric_id),
+                        reason=post_data.get('error'))
         return False
 
     time.sleep(request_delay)
@@ -453,9 +475,14 @@ def process_single_fa_image(image_path: Path, post_id: str, config: Dict[str, An
 
     if not downloaded_path:
         print("[ERROR]")
+        run_report.count("Download failed (FurAffinity)")
+        run_report.item("Download failed", file=image_path.name, site="FurAffinity", url=_post_url(numeric_id))
         return False
 
     print(f"[OK] -> {downloaded_path.name}")
+    run_report.count("Downloaded (FurAffinity)")
+    run_report.item("Downloaded", file=image_path.name, site="FurAffinity", url=_post_url(numeric_id),
+                    saved_as=str(downloaded_path))
 
     # Copy file times
     copy_file_times(image_path, downloaded_path)

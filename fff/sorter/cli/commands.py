@@ -14,6 +14,7 @@ from pathlib import Path
 from datetime import datetime
 
 from fff.common import paths as fff_paths
+from fff.common import run_report
 from fff.sorter import paths as sorter_paths
 
 logger = logging.getLogger('fff.sorter.cli')
@@ -121,7 +122,8 @@ class SortCommand(BaseCommand):
             if not args.skip_hash:
                 print("[SEARCH] Post-processing - Hashing destination directories...")
                 hash_start_time = time.time()
-                hash_manager.hash_all_destination_dirs()
+                with run_report.step("Hashing"):
+                    hash_manager.hash_all_destination_dirs()
                 hash_elapsed = time.time() - hash_start_time
                 print(f"[OK] Hashing completed in {hash_elapsed:.2f} seconds")
 
@@ -331,6 +333,7 @@ class ArchiveCommand(BaseCommand):
 
                 print("\n[CHART] Total Summary:")
                 print(f"   Files: {total_files}")
+                run_report.count("Files that would be archived (dry run)", total_files)
                 print(f"   Total Size: {format_size(total_size)}")
                 print("\n[OK] Dry-run completed - no files were moved")
             else:
@@ -364,6 +367,8 @@ class ArchiveCommand(BaseCommand):
                 print(f"   [DATA] Total Size: {format_size(total_size)}")
                 print(f"   [ERROR] Files Failed: {total_failed}")
                 print("\n[OK] Archive operation completed successfully")
+                run_report.count("Files archived", total_archived)
+                run_report.count("Files that failed to archive", total_failed)
 
             logger.info("Archive operation completed")
 
@@ -915,6 +920,8 @@ class MaintenanceCommand(BaseCommand):
             # 5. Display statistics
             print("  [CHART] Gathering database statistics...")
             cls._display_database_statistics(db_manager, config)
+
+            run_report.count("Database issues found by verification", issues_found)
 
             # Summary
             if issues_found == 0:
@@ -1647,6 +1654,8 @@ class MaintenanceCommand(BaseCommand):
                             if deduped_count:
                                 msg += f", removed {deduped_count} stale duplicate entries"
                             print(msg)
+                            run_report.count("Database paths updated (file found in a subfolder)", updated_count)
+                            run_report.count("Stale duplicate database rows removed", deduped_count)
 
                         if orphaned_entries:
                             print(f"     [DELETE]  {dest_key}: Removing {len(orphaned_entries)} orphaned entries...")
@@ -1767,6 +1776,8 @@ class MaintenanceCommand(BaseCommand):
                                     if deduped_count:
                                         msg += f", removed {deduped_count} stale duplicate entries"
                                     print(msg)
+                                    run_report.count("Database paths updated (file found in a subfolder)", updated_count)
+                                    run_report.count("Stale duplicate database rows removed", deduped_count)
 
                                 if orphaned_entries:
                                     print(f"     [DELETE]  favorites: Removing {len(orphaned_entries)} orphaned entries...")
@@ -1897,6 +1908,8 @@ class MaintenanceCommand(BaseCommand):
                             if deduped_count:
                                 msg += f", removed {deduped_count} stale duplicate entries"
                             print(msg)
+                            run_report.count("Database paths updated (file found in a subfolder)", updated_count)
+                            run_report.count("Stale duplicate database rows removed", deduped_count)
 
                         if orphaned_entries:
                             print(f"     [DELETE]  {table_name}: Removing {len(orphaned_entries)} orphaned entries...")
@@ -2026,6 +2039,8 @@ class MaintenanceCommand(BaseCommand):
 
                 except Exception as e:
                     print(f"     [ERROR] Error fixing {table_name}: {e}")
+
+            run_report.count("Orphaned database rows removed (file no longer on disk)", total_fixed)
 
             # Summary
             if total_fixed > 0:
@@ -3030,6 +3045,7 @@ class ArtistSortCommand(BaseCommand):
                 return 1
 
             print(f"\n[OK] Loaded {len(artist_manager.favorite_artists)} favorite artists")
+            run_report.value("Favorite artists loaded", len(artist_manager.favorite_artists))
 
             if args.debug:
                 print("\n[Clipboard] Artists loaded:")
@@ -3061,6 +3077,7 @@ class ArtistSortCommand(BaseCommand):
             print(f"{'='*80}\n")
 
             logger.info(f"Artist sorting completed - {files_moved} files moved")
+            run_report.count("Files moved", files_moved)
             return 0
 
         except Exception as e:

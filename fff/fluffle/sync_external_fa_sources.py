@@ -26,7 +26,7 @@ from fff.clients.furaffinity import (
     FASubmissionNotFoundError
 )
 from fff.common import config as fff_config
-from fff.common import db
+from fff.common import db, run_report
 from fff.common.logging import logged_command
 
 MAX_CHECK_ATTEMPTS = 10  # a source that keeps failing stops being retried after this many runs
@@ -334,141 +334,158 @@ def main():
     print("STEP 1: Pulling source links from e621_posts_db")
     print("=" * 80)
 
-    print("Querying external source_links table...")
-    external_sources = get_external_fa_sources(external_conn)
-    print(f"Found {len(external_sources)} FA source links in external database\n")
+    with run_report.step("Collect FA links from e621"):
+        print("Querying external source_links table...")
+        external_sources = get_external_fa_sources(external_conn)
+        print(f"Found {len(external_sources)} FA source links in external database\n")
 
-    # Get existing post IDs to avoid duplicates
-    print("Checking for existing entries in local database...")
-    existing_post_ids = get_existing_post_ids(local_conn)
-    print(f"Already tracking {len(existing_post_ids)} FA posts\n")
+        # Get existing post IDs to avoid duplicates
+        print("Checking for existing entries in local database...")
+        existing_post_ids = get_existing_post_ids(local_conn)
+        print(f"Already tracking {len(existing_post_ids)} FA posts\n")
 
-    # Process and insert new sources
-    print("Processing and inserting new sources...")
-    new_count = 0
-    skipped_count = 0
-    invalid_count = 0
+        # Process and insert new sources
+        print("Processing and inserting new sources...")
+        new_count = 0
+        skipped_count = 0
+        invalid_count = 0
 
-    for source in external_sources:
-        source_link = source.get('source_link', '')
+        for source in external_sources:
+            source_link = source.get('source_link', '')
 
-        # Extract FA post ID
-        post_id = extract_fa_post_id(source_link)
+            # Extract FA post ID
+            post_id = extract_fa_post_id(source_link)
 
-        if not post_id:
-            invalid_count += 1
-            continue
+            if not post_id:
+                invalid_count += 1
+                continue
 
-        # Skip if already tracked
-        if post_id in existing_post_ids:
-            skipped_count += 1
-            continue
+            # Skip if already tracked
+            if post_id in existing_post_ids:
+                skipped_count += 1
+                continue
 
-        # Insert new source
-        if insert_new_source(local_conn, source_link, post_id):
-            new_count += 1
-            existing_post_ids.add(post_id)  # Add to set to avoid duplicates in this run
+            # Insert new source
+            if insert_new_source(local_conn, source_link, post_id):
+                new_count += 1
+                existing_post_ids.add(post_id)  # Add to set to avoid duplicates in this run
 
-            if new_count % 100 == 0:
-                print(f"  Inserted {new_count} new sources...")
+                if new_count % 100 == 0:
+                    print(f"  Inserted {new_count} new sources...")
 
-    print(f"\n  New sources added: {new_count}")
-    print(f"  Already tracked (skipped): {skipped_count}")
-    print(f"  Invalid links (no post ID): {invalid_count}\n")
+        print(f"\n  New sources added: {new_count}")
+        print(f"  Already tracked (skipped): {skipped_count}")
+        print(f"  Invalid links (no post ID): {invalid_count}\n")
+        run_report.count("FA links found", len(external_sources))
+        run_report.count("New sources added", new_count)
+        run_report.count("Already tracked", skipped_count)
+        run_report.count("Invalid links", invalid_count)
 
     # Step 2: Check unchecked sources for favorite status and favorite them
     print("=" * 80)
     print("STEP 2: Checking and favoriting unchecked sources")
     print("=" * 80)
 
-    # Get Firefox cookies
-    print("Loading Firefox cookies...")
-    cookies = get_firefox_cookies()
-    if not cookies:
-        print("Error: Could not load Firefox cookies.")
-        print("Please make sure you're logged into FurAffinity in Firefox.")
-        print("\nSkipping favorite status checks.")
-        external_conn.close()
-        local_conn.close()
-        return
+    with run_report.step("Favorite unchecked sources"):
+        # Get Firefox cookies
+        print("Loading Firefox cookies...")
+        cookies = get_firefox_cookies()
+        if not cookies:
+            print("Error: Could not load Firefox cookies.")
+            print("Please make sure you're logged into FurAffinity in Firefox.")
+            print("\nSkipping favorite status checks.")
+            run_report.value("Favorite checks", "skipped: could not load Firefox cookies")
+            external_conn.close()
+            local_conn.close()
+            return
 
-    print("  [OK] Firefox cookies loaded\n")
+        print("  [OK] Firefox cookies loaded\n")
 
-    # Get unchecked sources
-    print("Getting unchecked sources...")
-    unchecked = get_unchecked_sources(local_conn)
-    print(f"Found {len(unchecked)} unchecked sources\n")
+        # Get unchecked sources
+        print("Getting unchecked sources...")
+        unchecked = get_unchecked_sources(local_conn)
+        print(f"Found {len(unchecked)} unchecked sources\n")
+        run_report.count("Unchecked sources found", len(unchecked))
 
-    if unchecked:
-        print(f"Checking and favoriting posts (with {2.0}s delay between requests)...")
+        if unchecked:
+            print(f"Checking and favoriting posts (with {2.0}s delay between requests)...")
 
-        checked_count = 0
-        already_favorited_count = 0
-        newly_favorited_count = 0
-        failed_to_favorite_count = 0
-        not_found_count = 0
-        error_count = 0
+            checked_count = 0
+            already_favorited_count = 0
+            newly_favorited_count = 0
+            failed_to_favorite_count = 0
+            not_found_count = 0
+            error_count = 0
 
-        for i, source in enumerate(unchecked, 1):
-            source_id = source['id']
-            post_id = source['post_id']
+            for i, source in enumerate(unchecked, 1):
+                source_id = source['id']
+                post_id = source['post_id']
 
-            print(f"[{i}/{len(unchecked)}] FA post {post_id}...", end=" ")
+                print(f"[{i}/{len(unchecked)}] FA post {post_id}...", end=" ")
 
-            try:
-                # Check if favorited
-                is_fav = check_if_fa_favorited(post_id, cookies)
+                try:
+                    # Check if favorited
+                    is_fav = check_if_fa_favorited(post_id, cookies)
 
-                if is_fav is None:
-                    # Couldn't read the page (FA down or blocking us) - leave unchecked to retry next run
-                    print("[ERROR] Could not check favorite status; will retry")
-                    update_check_attempt(local_conn, source_id, "favorite status check failed")
-                    error_count += 1
-                elif is_fav:
-                    print("[OK] Already favorited")
-                    already_favorited_count += 1
-                    # Update database - mark as favorited
-                    update_source_check_status(local_conn, source_id, True)
-                    checked_count += 1
-                else:
-                    print("[ ] Not favorited, adding...", end=" ")
-                    time.sleep(1.0)  # Small delay before favoriting
-
-                    # Try to favorite
-                    if add_to_fa_favorites(post_id, cookies):
-                        print("[OK] Successfully favorited")
-                        newly_favorited_count += 1
+                    if is_fav is None:
+                        # Couldn't read the page (FA down or blocking us) - leave unchecked to retry next run
+                        print("[ERROR] Could not check favorite status; will retry")
+                        update_check_attempt(local_conn, source_id, "favorite status check failed")
+                        error_count += 1
+                    elif is_fav:
+                        print("[OK] Already favorited")
+                        already_favorited_count += 1
                         # Update database - mark as favorited
                         update_source_check_status(local_conn, source_id, True)
                         checked_count += 1
                     else:
-                        print("[ERROR] Failed to favorite; will retry")
-                        failed_to_favorite_count += 1
-                        # Leave unchecked so the next run retries it
-                        update_check_attempt(local_conn, source_id, "favorite request failed")
+                        print("[ ] Not favorited, adding...", end=" ")
+                        time.sleep(1.0)  # Small delay before favoriting
 
-            except FASubmissionNotFoundError:
-                print("[INFO] Post deleted on FA - can't favorite")
-                not_found_count += 1
-                # Mark as checked (not favorited) so it is never retried
-                update_source_check_status(local_conn, source_id, False, "deleted on FA")
-                checked_count += 1
+                        # Try to favorite
+                        if add_to_fa_favorites(post_id, cookies):
+                            print("[OK] Successfully favorited")
+                            newly_favorited_count += 1
+                            run_report.item("Favorited on FurAffinity", post=post_id,
+                                            url=source.get('source_link'))
+                            # Update database - mark as favorited
+                            update_source_check_status(local_conn, source_id, True)
+                            checked_count += 1
+                        else:
+                            print("[ERROR] Failed to favorite; will retry")
+                            failed_to_favorite_count += 1
+                            # Leave unchecked so the next run retries it
+                            update_check_attempt(local_conn, source_id, "favorite request failed")
 
-            except Exception as e:
-                print(f"[ERROR] {str(e)}")
-                update_check_attempt(local_conn, source_id, str(e))
-                error_count += 1
+                except FASubmissionNotFoundError:
+                    print("[INFO] Post deleted on FA - can't favorite")
+                    not_found_count += 1
+                    run_report.item("Deleted on FurAffinity", post=post_id, url=source.get('source_link'))
+                    # Mark as checked (not favorited) so it is never retried
+                    update_source_check_status(local_conn, source_id, False, "deleted on FA")
+                    checked_count += 1
 
-            # Rate limiting
-            if i < len(unchecked):
-                time.sleep(2.0)  # FA is strict about rate limiting
+                except Exception as e:
+                    print(f"[ERROR] {str(e)}")
+                    update_check_attempt(local_conn, source_id, str(e))
+                    error_count += 1
 
-        print(f"\n  Checked: {checked_count}")
-        print(f"  Already favorited: {already_favorited_count}")
-        print(f"  Newly favorited: {newly_favorited_count}")
-        print(f"  Failed to favorite: {failed_to_favorite_count}")
-        print(f"  Deleted on FA: {not_found_count}")
-        print(f"  Errors: {error_count}\n")
+                # Rate limiting
+                if i < len(unchecked):
+                    time.sleep(2.0)  # FA is strict about rate limiting
+
+            print(f"\n  Checked: {checked_count}")
+            print(f"  Already favorited: {already_favorited_count}")
+            print(f"  Newly favorited: {newly_favorited_count}")
+            print(f"  Failed to favorite: {failed_to_favorite_count}")
+            print(f"  Deleted on FA: {not_found_count}")
+            print(f"  Errors: {error_count}\n")
+            run_report.count("Checked", checked_count)
+            run_report.count("Already favorited", already_favorited_count)
+            run_report.count("Favorited on FurAffinity", newly_favorited_count)
+            run_report.count("Failed to favorite", failed_to_favorite_count)
+            run_report.count("Deleted on FurAffinity", not_found_count)
+            run_report.count("Check errors", error_count)
 
     # Close external connection
     external_conn.close()
@@ -486,6 +503,11 @@ def main():
     print(f"Unchecked sources: {stats.get('unchecked_count', 0)}")
     print(f"Invalid links: {stats.get('invalid_links', 0)}")
     print()
+    run_report.value("Total tracked sources", stats.get('total', 0))
+    run_report.value("Checked sources", stats.get('checked_count', 0))
+    run_report.value("Favorited sources", stats.get('favorited_count', 0))
+    run_report.value("Unchecked sources", stats.get('unchecked_count', 0))
+    run_report.value("Invalid links", stats.get('invalid_links', 0))
 
     # Close local connection
     local_conn.close()

@@ -9,7 +9,7 @@
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6)
 ![Database: MySQL](https://img.shields.io/badge/database-MySQL-4479A1?logo=mysql&logoColor=white)
 
-Version 1.37.1 · [Changelog](CHANGELOG.md) · [Commands](docs/COMMANDS.md) · [Usage guide](docs/USAGE.md)
+Version 1.38.0 · [Changelog](CHANGELOG.md) · [Commands](docs/COMMANDS.md) · [Usage guide](docs/USAGE.md)
 
 </div>
 
@@ -103,7 +103,9 @@ On macOS or Linux, use `.venv/bin/…` and `source .venv/bin/activate`.
 ## Nightly run
 
 `fff daily` runs: **backup → source search → sort → e621 sync → AI cleanup → sort → FurAffinity
-sync**. A failed stage doesn't stop the rest, and each run writes a summary to `logs/daily/`.
+sync**. A failed stage doesn't stop the rest. When the run ends you get a report of everything it
+did: every file moved, renamed or deleted, every error and warning, and each stage's numbers. Open it
+from the FFF Manager's **Daily reports**, or have it emailed (`daily_report` in `config.yaml`).
 
 To schedule it, add a Windows Task Scheduler task:
 
@@ -147,7 +149,7 @@ Run **`fff doctor`** first. It checks everything and lists what's wrong.
 | Gallery says "Unknown host" | Use <http://127.0.0.1:5000>, or `fff web --allow-host NAME` |
 | No **Open file** button | Only shown on the computer running `fff web` |
 | FurAffinity stages skipped | `fff consent browser-cookies` |
-| Nightly run failed | See `logs/daily/` |
+| Nightly run failed | Open **Daily reports** in the FFF Manager, or see `logs/daily/` |
 | Something went wrong | `fff db restore` brings back a nightly backup |
 
 ## Development
