@@ -94,7 +94,9 @@ When the run ends, `fff daily` also writes a report of everything the stages did
 
 Open reports from the FFF Manager: **Overview → Daily reports**, or **Tools → Daily reports**. You can also run `fff gui daily-reports`. Reports older than `daily_report.keep_days` (default 30) are deleted.
 
-`daily_report.sections` in `config.yaml` turns each part of the report on or off. To get the report by email, set `daily_report.email.enabled: true` and fill in the SMTP settings. The email has its own `sections`, and `when: problems` sends it only when a stage failed or something logged an error. Put the SMTP password in `secrets.yaml` as `daily_report.email.password`. To check the settings, run `fff daily --email-test`, which emails the newest report.
+`daily_report.sections` in `config.yaml` turns each part of the report on or off. To get the report by email, open the FFF Manager's **Settings** and go to the **Email** tab: tick **Email the daily report**, enter the addresses and the mail server (SMTP server, security, port, username and password), and choose whether to send after every run or only when a stage failed or something logged an error. The email has its own sections. **Save and send a test email** checks the settings: it sends the newest report, or a short test message if `fff daily` hasn't run yet. Gmail, Outlook and Yahoo need an app password, not your account password.
+
+The tab saves to `daily_report.email` in `config.yaml`, and the password to `secrets.yaml` as `daily_report.email.password`, so you can also edit those by hand. `fff daily --email-test` sends the same test from the command line.
 
 Use each command's `--help` to see its options. For example:
 

@@ -48,8 +48,10 @@ daily_report:
     deletes: true         # deleted files, removed folders, files sent to the Recycle Bin
     items: true           # downloads, favorites added, sources found, ...
   email:
-    # Email the report when the run finishes. The SMTP password goes in secrets.yaml as
-    # daily_report.email.password. Check the settings with 'fff daily --email-test'.
+    # Email the report when the run finishes. Easiest set up in the FFF Manager: Settings ›
+    # Email. The SMTP password goes in secrets.yaml as daily_report.email.password. Check the
+    # settings with the tab's test button or 'fff daily --email-test'.
+    # 'to' can be a list or one string of addresses separated by commas.
     enabled: false
     when: always          # always | problems (a stage failed, or something logged an error)
     to: []                # e.g. [you@example.com]

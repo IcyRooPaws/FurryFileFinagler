@@ -30,7 +30,12 @@ from there, and a test checks that the newest entry here matches it.
   turns each part of the report on or off. With `daily_report.email.enabled` (off by default),
   the report is emailed when the run ends: always, or only when something went wrong
   (`when: problems`), with its own `sections`. The SMTP password goes in `secrets.yaml`.
-  `fff daily --email-test` emails the newest report to check the settings.
+  `fff daily --email-test` emails the newest report (or a short test message before the first
+  run) to check the settings.
+- An **Email** tab in the Settings tool for all of that: turn emailing on, recipients, when to
+  send, the SMTP server, security, port, login and password, sender, subject, attaching the
+  report, and which sections the email shows. **Save and send a test email** checks the settings
+  without leaving the tool. The password is saved to `secrets.yaml`, the rest to `config.yaml`.
 
 ### Fixed
 - Tag rules with "Allow Files from Fav Artists" unticked no longer log `unsupported operand

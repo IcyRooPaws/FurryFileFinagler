@@ -65,7 +65,8 @@ def add_arguments(p) -> None:
                    help="Stop after a stage fails (default: run the remaining stages anyway)")
     p.add_argument("--dry-run", action="store_true", help="Only print the commands that would run")
     p.add_argument("--email-test", action="store_true",
-                   help="Email the newest daily report now (checks the daily_report.email settings) and exit")
+                   help="Email the newest daily report now (a test message if there is none yet) to check "
+                        "the daily_report.email settings, and exit")
 
 
 def plan(args) -> list[tuple[str, list[str], str]]:
@@ -204,12 +205,9 @@ def _write_report(args, stages, results, run_dir: Path, started: datetime, stamp
 
 
 def email_test(args) -> int:
-    """Email the newest daily report now, whatever daily_report.email.enabled says (to check the settings)."""
-    reports = daily_report.list_reports()
-    if not reports:
-        print("No daily report yet: run 'fff daily' first.")
-        return 1
-    newest = reports[0]
-    result = daily_report.email_report(daily_report.load(newest), newest.with_suffix(".html"), force=True)
-    print(f"{newest.stem}: {result}")
-    return 0 if result.startswith("sent") else 1
+    """Email the newest daily report now, whatever daily_report.email.enabled says (to check the settings).
+
+    Before the first report, a short test message goes instead."""
+    result = daily_report.send_test()
+    print(result)
+    return 0 if "FAILED" not in result else 1

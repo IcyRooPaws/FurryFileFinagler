@@ -9,7 +9,8 @@ the report is also emailed.
 
 ``daily_report.sections`` chooses what the report file shows; ``daily_report.email.sections``
 what the email shows. Everything is shown unless switched off. The SMTP password goes in
-secrets.yaml as ``daily_report.email.password``.
+secrets.yaml as ``daily_report.email.password``. The Settings tool's Email tab
+(``fff.gui.setup_ui``) edits all of it.
 """
 from __future__ import annotations
 
@@ -432,23 +433,43 @@ def should_email(report: dict, email: dict) -> bool:
     return email.get("when", "always") != "problems" or has_problems(report)
 
 
-def build_email(report: dict, email: dict, report_path: Path | None = None) -> EmailMessage:
-    recipients = email.get("to") or []
-    if isinstance(recipients, str):
-        recipients = [recipients]
-    if not recipients or not email.get("smtp_host"):
+def recipients(email: dict) -> list[str]:
+    """``to`` as a list: a YAML list, or one string of addresses separated by commas or semicolons."""
+    to = email.get("to") or []
+    if isinstance(to, str):
+        to = re.split(r"[,;\s]+", to)
+    return [str(address).strip() for address in to if str(address).strip()]
+
+
+def _new_message(email: dict) -> tuple[EmailMessage, list[str]]:
+    to = recipients(email)
+    if not to or not email.get("smtp_host"):
         raise ValueError("daily_report.email needs 'to' and 'smtp_host'")
-    started = datetime.fromisoformat(report["started"])
     msg = EmailMessage()
+    msg["From"] = email.get("from") or email.get("username") or to[0]
+    msg["To"] = ", ".join(to)
+    return msg, to
+
+
+def build_email(report: dict, email: dict, report_path: Path | None = None) -> EmailMessage:
+    msg, _to = _new_message(email)
+    started = datetime.fromisoformat(report["started"])
     msg["Subject"] = str(email.get("subject") or DEFAULTS["email"]["subject"]).format(
         date=f"{started:%Y-%m-%d}", headline=headline(report), environment=report["environment"])
-    msg["From"] = email.get("from") or email.get("username") or recipients[0]
-    msg["To"] = ", ".join(recipients)
     msg.set_content(summary_text(report))
     msg.add_alternative(render_html(report, email.get("sections")), subtype="html")
     if email.get("attach_report") and report_path and Path(report_path).exists():
         msg.add_attachment(Path(report_path).read_bytes(), maintype="text", subtype="html",
                            filename=Path(report_path).name)
+    return msg
+
+
+def build_test_email(email: dict) -> EmailMessage:
+    """A short message to check the settings before 'fff daily' has written a report."""
+    msg, _to = _new_message(email)
+    msg["Subject"] = "FFF daily: test email"
+    msg.set_content("This is a test from FurryFileFinagler. The email settings work.\n\n"
+                    "Once 'fff daily' has run, the test sends its newest report instead.")
     return msg
 
 
@@ -467,14 +488,35 @@ def send_email(msg: EmailMessage, email: dict, smtp_factory=None) -> None:
         smtp.send_message(msg)
 
 
-def email_report(report: dict, report_path: Path | None, *, force: bool = False, smtp_factory=None) -> str:
-    """Email the report if configured (``force``: whatever ``enabled``/``when`` say). Returns what happened."""
-    email = settings()["email"]
-    if not force and not should_email(report, email):
-        return "not sent (daily_report.email is off)" if not email.get("enabled") else "not sent (no problems)"
+def _send(build, email: dict, smtp_factory) -> str:
     try:
-        send_email(build_email(report, email, report_path), email, smtp_factory)
+        send_email(build(), email, smtp_factory)
     except Exception as exc:
         logger.error(f"Daily report email failed: {exc}")
         return f"FAILED: {exc}"
-    return f"sent to {', '.join(email['to'] if isinstance(email['to'], list) else [email['to']])}"
+    return f"sent to {', '.join(recipients(email))}"
+
+
+def email_report(report: dict, report_path: Path | None, *, force: bool = False, smtp_factory=None,
+                 email: dict | None = None) -> str:
+    """Email the report if configured (``force``: whatever ``enabled``/``when`` say). Returns what happened.
+
+    ``email``: these settings instead of ``daily_report.email`` from the config."""
+    email = settings()["email"] if email is None else email
+    if not force and not should_email(report, email):
+        return "not sent (daily_report.email is off)" if not email.get("enabled") else "not sent (no problems)"
+    return _send(lambda: build_email(report, email, report_path), email, smtp_factory)
+
+
+def send_test(email: dict | None = None, smtp_factory=None) -> str:
+    """Email the newest report now, whatever ``enabled``/``when`` say, to check the settings.
+
+    Before the first report there is nothing to send, so a short test message goes instead.
+    Returns what happened ("sent to ..." or "FAILED: ...")."""
+    email = settings()["email"] if email is None else email
+    reports = list_reports()
+    if reports:
+        newest = reports[0]
+        return f"{newest.stem}: " + email_report(load(newest), newest.with_suffix(".html"), force=True,
+                                                  smtp_factory=smtp_factory, email=email)
+    return "test message: " + _send(lambda: build_test_email(email), email, smtp_factory)

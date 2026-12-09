@@ -304,6 +304,29 @@ def test_email_test_sends_the_newest_report(monkeypatch, capsys):
     assert len(FakeSMTP.sent) == 1 and "sent to me@example.com" in capsys.readouterr().out
 
 
+def test_email_test_before_any_report_sends_a_test_message(monkeypatch, capsys):
+    FakeSMTP.sent = []
+    monkeypatch.setattr(daily_report, "settings", lambda: {**daily_report.DEFAULTS, "email": {**EMAIL, "enabled": False}})
+    monkeypatch.setattr(daily_report.smtplib, "SMTP", FakeSMTP)
+    assert daily_report.list_reports() == []
+    assert daily.run(parse("daily", "--email-test")) == 0
+    [(_smtp, msg)] = FakeSMTP.sent
+    assert msg["Subject"] == "FFF daily: test email"
+    assert "test message: sent to me@example.com" in capsys.readouterr().out
+
+
+def test_email_test_fails_without_a_server(monkeypatch, capsys):
+    monkeypatch.setattr(daily_report, "settings", lambda: {**daily_report.DEFAULTS, "email": {**EMAIL, "smtp_host": ""}})
+    assert daily.run(parse("daily", "--email-test")) == 1
+    assert "FAILED" in capsys.readouterr().out
+
+
+def test_recipients_accepts_a_list_or_one_string():
+    assert daily_report.recipients({"to": "a@x.com, b@x.com;c@x.com"}) == ["a@x.com", "b@x.com", "c@x.com"]
+    assert daily_report.recipients({"to": ["a@x.com", " "]}) == ["a@x.com"]
+    assert daily_report.recipients({}) == []
+
+
 # --- the Manager's Daily reports tool -----------------------------------------------------------
 
 def test_daily_reports_tool_lists_reports_newest_first():

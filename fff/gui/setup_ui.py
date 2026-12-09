@@ -97,6 +97,95 @@ def _collect_documents(documents: dict, editors: dict) -> dict:
     return result
 
 
+# --- the Email tab: daily_report.email in config.yaml, its password in secrets.yaml ------------
+
+EMAIL_PATH = ("daily_report", "email")
+EMAIL_WHEN = {"always": "After every run",
+              "problems": "Only when a stage failed or something logged an error"}
+EMAIL_SECURITY = {"starttls": "STARTTLS", "ssl": "SSL/TLS", "none": "None (unencrypted)"}
+SECURITY_PORTS = {"starttls": 587, "ssl": 465, "none": 25}
+
+
+def _get_path(data: dict, path: tuple[str, ...]) -> Any:
+    for key in path:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def email_form(config: dict, secrets: dict) -> dict:
+    """The Email tab's starting values, from config.yaml's daily_report.email and secrets.yaml's password."""
+    from fff.cli import daily_report
+    from fff.common import config as fff_config
+    from fff.common.first_run import is_placeholder
+
+    email = fff_config.deep_merge(daily_report.DEFAULTS["email"], _get_path(config, EMAIL_PATH) or {})
+    password = _get_path(secrets, EMAIL_PATH + ("password",))
+    sections = email.get("sections") or {}
+    return {
+        "enabled": bool(email.get("enabled")),
+        "when": email.get("when") if email.get("when") in EMAIL_WHEN else "always",
+        "to": ", ".join(daily_report.recipients(email)),
+        "smtp_host": str(email.get("smtp_host") or ""),
+        "smtp_port": str(email.get("smtp_port") or ""),
+        "security": str(email.get("security") or "starttls").lower(),
+        "username": str(email.get("username") or ""),
+        "password": "" if is_placeholder(password) else str(password),
+        "from": str(email.get("from") or ""),
+        "subject": str(email.get("subject") or ""),
+        "attach_report": bool(email.get("attach_report")),
+        "sections": {key: bool(sections.get(key, True)) for key in daily_report.SECTIONS},
+    }
+
+
+def apply_email(config: dict, secrets: dict, form: dict) -> None:
+    """Check the Email tab's values and write them into ``config`` and ``secrets``. Raises ValueError."""
+    from fff.cli import daily_report
+    from fff.common.first_run import is_placeholder
+
+    to = daily_report.recipients({"to": form["to"]})
+    host = form["smtp_host"].strip()
+    if form["enabled"] and not (to and host):
+        raise ValueError("Email: to send the daily report, enter an address in To and the SMTP server "
+                         "(or untick 'Email the daily report').")
+    bad = [address for address in to if "@" not in address]
+    if bad:
+        raise ValueError(f"Email: {', '.join(bad)} is not an email address.")
+    security = form["security"]
+    if security not in SECURITY_PORTS:
+        raise ValueError(f"Email: security must be one of {', '.join(SECURITY_PORTS)}.")
+    raw_port = str(form["smtp_port"]).strip()
+    try:
+        port = int(raw_port) if raw_port else SECURITY_PORTS[security]
+    except ValueError:
+        raise ValueError(f"Email: the port must be a number, such as {SECURITY_PORTS[security]}.") from None
+    if not 0 < port < 65536:
+        raise ValueError("Email: the port must be between 1 and 65535.")
+
+    email = _get_path(config, EMAIL_PATH)
+    if not isinstance(email, dict):
+        _set_path(config, EMAIL_PATH, {})
+        email = _get_path(config, EMAIL_PATH)
+    email.update({
+        "enabled": bool(form["enabled"]),
+        "when": form["when"] if form["when"] in EMAIL_WHEN else "always",
+        "to": to,
+        "from": form["from"].strip(),
+        "smtp_host": host,
+        "smtp_port": port,
+        "security": security,
+        "username": form["username"].strip(),
+        "subject": form["subject"].strip() or daily_report.DEFAULTS["email"]["subject"],
+        "attach_report": bool(form["attach_report"]),
+        "sections": {key: bool(form["sections"].get(key, True)) for key in daily_report.SECTIONS},
+    })
+    email.pop("password", None)  # never in config.yaml
+    # An empty password field leaves the example's placeholder alone rather than writing ''.
+    if form["password"] or not is_placeholder(_get_path(secrets, EMAIL_PATH + ("password",))):
+        _set_path(secrets, EMAIL_PATH + ("password",), form["password"])
+
+
 def save_documents(config_path: Path, secrets_path: Path, config: dict, secrets: dict) -> None:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8")
@@ -135,8 +224,7 @@ def build(parent, config_path: str | Path | None = None) -> None:
         for entry in secret_entries:
             entry.configure(show=mask)
 
-    def add_document(title: str, document: dict, section_names: list[str], editors: dict,
-                     secret: bool = False) -> None:
+    def new_tab(title: str):
         tab = ttk.Frame(notebook)
         notebook.add(tab, text=title)
         canvas = tk.Canvas(tab, highlightthickness=0, background=palette["page"])
@@ -148,7 +236,14 @@ def build(parent, config_path: str | Path | None = None) -> None:
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         content.columnconfigure(1, weight=1)
+        return content
 
+    # Edited on their own tab (build_email_tab), so the generic tabs leave them out.
+    own_tab = (EMAIL_PATH,)
+
+    def add_document(title: str, document: dict, section_names: list[str], editors: dict,
+                     secret: bool = False) -> None:
+        content = new_tab(title)
         row = 0
         if secret:
             ttk.Checkbutton(content, text="Show credential values", variable=show_secrets,
@@ -158,12 +253,15 @@ def build(parent, config_path: str | Path | None = None) -> None:
         for section_name in section_names:
             if section_name not in document:
                 continue
-            section = document[section_name]
+            fields = [(path, value) for path, value in _flatten({section_name: document[section_name]})
+                      if not any(path[:len(skip)] == skip for skip in own_tab)]
+            if not fields:
+                continue
             ttk.Label(content, text=section_name.replace("_", " ").title(),
                       style="Section.TLabel").grid(
                 row=row, column=0, columnspan=2, sticky="w", pady=(12, 4))
             row += 1
-            for path, value in _flatten({section_name: section}):
+            for path, value in fields:
                 key = path[-1].lower()
                 field_label = path[-1].replace("_", " ").capitalize()
                 ttk.Label(content, text=field_label).grid(
@@ -200,11 +298,141 @@ def build(parent, config_path: str | Path | None = None) -> None:
                                                               padx=(8, 0), pady=5)
                 row += 2
 
+    def build_email_tab():
+        """The Email tab; returns a function that reads its values (for apply_email)."""
+        from fff.cli import daily_report
+
+        form = email_form(config, secrets)
+        content = new_tab("Email")
+        content.columnconfigure(1, weight=0, minsize=360)
+        row = 0
+
+        def section(text: str) -> None:
+            nonlocal row
+            ttk.Label(content, text=text, style="Section.TLabel").grid(
+                row=row, column=0, columnspan=3, sticky="w", pady=(16, 4))
+            row += 1
+
+        def field(label: str, widget, hint: str = "") -> None:
+            nonlocal row
+            ttk.Label(content, text=label).grid(row=row, column=0, sticky="w", padx=(0, 14), pady=(5, 0))
+            widget.grid(row=row, column=1, sticky="ew", pady=(5, 0))
+            row += 1
+            if hint:
+                ttk.Label(content, text=hint, style="Muted.TLabel").grid(
+                    row=row, column=1, columnspan=2, sticky="w", pady=(1, 0))
+                row += 1
+
+        def entry(value: str, **options):
+            widget = ttk.Entry(content, **options)
+            widget.insert(0, value)
+            return widget
+
+        def choice(names: dict, value: str):
+            variable = tk.StringVar(value=names[value] if value in names else next(iter(names.values())))
+            box = ttk.Combobox(content, textvariable=variable, values=list(names.values()), state="readonly")
+            return box, lambda: next(key for key, text in names.items() if text == variable.get())
+
+        ttk.Label(content, text="When 'fff daily' finishes, email its report. The settings are saved to "
+                                "config.yaml (daily_report.email) and the password to secrets.yaml.",
+                  style="Muted.TLabel", wraplength=620, justify="left").grid(
+            row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        enabled = tk.BooleanVar(value=form["enabled"])
+        ttk.Checkbutton(content, text="Email the daily report", variable=enabled).grid(
+            row=row, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        row += 1
+        when_box, when = choice(EMAIL_WHEN, form["when"])
+        field("Send", when_box)
+        to = entry(form["to"])
+        field("To", to, "Separate addresses with commas.")
+
+        section("Mail server")
+        host = entry(form["smtp_host"])
+        field("SMTP server", host, "For example smtp.gmail.com, smtp.office365.com or smtp.mail.yahoo.com.")
+        security_box, security = choice(EMAIL_SECURITY, form["security"])
+        field("Security", security_box)
+        port = entry(form["smtp_port"], width=8)
+        field("Port", port, "STARTTLS usually uses 587, SSL/TLS 465.")
+        port.grid_configure(sticky="w")
+
+        def security_changed(_event=None) -> None:  # follow the usual port unless one was typed in
+            current = port.get().strip()
+            if not current or current in {str(p) for p in SECURITY_PORTS.values()}:
+                port.delete(0, "end")
+                port.insert(0, str(SECURITY_PORTS[security()]))
+        security_box.bind("<<ComboboxSelected>>", security_changed)
+
+        username = entry(form["username"])
+        field("Username", username, "Usually your full email address. Leave empty if the server needs no login.")
+        password = entry(form["password"], show="" if show_secrets.get() else "*")
+        secret_entries.append(password)
+        field("Password", password, "Gmail, Outlook and Yahoo need an app password, not your account password.")
+        ttk.Checkbutton(content, text="Show", variable=show_secrets, command=update_secret_visibility).grid(
+            row=row - 2, column=2, sticky="w", padx=(8, 0), pady=(5, 0))
+        sender = entry(form["from"])
+        field("From", sender, "Leave empty to send from the username.")
+
+        section("Message")
+        subject = entry(form["subject"])
+        field("Subject", subject, "{date}, {headline} and {environment} are filled in.")
+        attach = tk.BooleanVar(value=form["attach_report"])
+        ttk.Checkbutton(content, text="Attach the full report file", variable=attach).grid(
+            row=row, column=1, columnspan=2, sticky="w", pady=(8, 0))
+        row += 1
+
+        section("What the email shows")
+        boxes = ttk.Frame(content)
+        boxes.grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        shown = {}
+        for index, (key, heading) in enumerate(daily_report.SECTIONS.items()):
+            shown[key] = tk.BooleanVar(value=form["sections"][key])
+            ttk.Checkbutton(boxes, text=heading, variable=shown[key]).grid(
+                row=index // 2, column=index % 2, sticky="w", padx=(0, 24), pady=2)
+
+        def values() -> dict:
+            return {"enabled": enabled.get(), "when": when(), "to": to.get(), "smtp_host": host.get(),
+                    "smtp_port": port.get(), "security": security(), "username": username.get(),
+                    "password": password.get(), "from": sender.get(), "subject": subject.get(),
+                    "attach_report": attach.get(), "sections": {k: v.get() for k, v in shown.items()}}
+
+        section("Check the settings")
+        test_row = ttk.Frame(content)
+        test_row.grid(row=row, column=0, columnspan=3, sticky="w")
+        row += 1
+        test_button = ttk.Button(test_row, text="Save and send a test email", style="Secondary.TButton")
+        test_button.pack(side="left")
+        status = ttk.Label(content, text="Sends the newest daily report (or a short test message if there is "
+                                         "none yet), even with emailing switched off.",
+                           style="Muted.TLabel", wraplength=620, justify="left")
+        status.grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        def send_test() -> None:
+            if collect_and_save() is None:
+                return
+            test_button.configure(state="disabled")
+            status.configure(text="Sending…", style="Muted.TLabel")
+
+            def done(result) -> None:
+                test_button.configure(state="normal")
+                status.configure(text=str(result), style="Error.TLabel" if "FAILED" in str(result) else "Ok.TLabel")
+
+            def failed(exc) -> None:
+                test_button.configure(state="normal")
+                status.configure(text=f"FAILED: {exc}", style="Error.TLabel")
+
+            tool_host.run_in_background(content, daily_report.send_test, done, failed)
+
+        test_button.configure(command=send_test)
+        return values
+
     add_document("Connections", config, ["environment", "test_paths_root", "database", "databases", "e621"],
                  config_editors)
     add_document("Source Search", config, ["fluffle"], config_editors)
     add_document("Archive", config, ["archive"], config_editors)
     add_document("Library Sorting", config, ["sorter"], config_editors)
+    email_values = build_email_tab()
     add_document("Credentials", secrets, list(secrets), secrets_editors, secret=True)
     extra_sections = [key for key in config if key not in {
         "environment", "test_paths_root", "database", "databases", "e621", "fluffle", "archive", "sorter"}]
@@ -227,6 +455,7 @@ def build(parent, config_path: str | Path | None = None) -> None:
         try:
             saved_config = _collect_documents(config, config_editors)
             saved_secrets = _collect_documents(secrets, secrets_editors)
+            apply_email(saved_config, saved_secrets, email_values())
             save_documents(config_path, secrets_path, saved_config, saved_secrets)
             from fff.common import config as fff_config
             fff_config.load(config_path, secrets_path, reload=True)
